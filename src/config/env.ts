@@ -1,0 +1,101 @@
+import dotenv from 'dotenv';
+
+type NodeEnvironment = 'development' | 'test' | 'staging' | 'production';
+
+export function isDeployedEnv(env: NodeJS.ProcessEnv): boolean {
+  return env.NODE_ENV === 'production' || env.NODE_ENV === 'staging';
+}
+
+export function requestsPerMinute(value = '120'): number {
+  const limit = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('RATE_LIMIT_PER_MINUTE must be a positive integer.');
+  }
+  return limit;
+}
+
+interface Config {
+  port: number;
+  mongoUri: string;
+  nodeEnv: NodeEnvironment;
+  frontendOrigin: string;
+}
+
+export function optionalServiceUrl(env: NodeJS.ProcessEnv, key: string): URL | undefined {
+  const raw = env[key]?.trim();
+  if (!raw) return undefined;
+  const parsed = URL.parse(raw);
+  const loopback = parsed && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (!parsed || parsed.username || parsed.password || parsed.hash
+      || !(parsed.protocol === 'https:' || (!isDeployedEnv(env) && parsed.protocol === 'http:' && loopback))) {
+    throw new Error(`${key} must be an HTTPS endpoint (or loopback HTTP in non-deployed environments).`);
+  }
+  return parsed;
+}
+
+export function certificationUrl(env: NodeJS.ProcessEnv): URL | undefined {
+  return optionalServiceUrl(env, 'CERTIFICATION_URL');
+}
+
+export function evaluatorTimeoutMs(value = '3000'): number {
+  const parsed = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(parsed) || parsed < 50 || parsed > 3000) {
+    throw new Error('EVALUATOR_TIMEOUT_MS must be an integer between 50 and 3000.');
+  }
+  return parsed;
+}
+
+export type EvaluatorMode = 'docker' | 'isolated-process-dev';
+
+export function evaluatorMode(env: NodeJS.ProcessEnv): EvaluatorMode {
+  const raw = (env.EVALUATOR_MODE ?? 'docker').trim();
+  if (raw === 'docker') return 'docker';
+  if (raw === 'isolated-process-dev') {
+    if (isDeployedEnv(env)) {
+      throw new Error('EVALUATOR_MODE=isolated-process-dev is prohibited in staging and production.');
+    }
+    return 'isolated-process-dev';
+  }
+  throw new Error('EVALUATOR_MODE must be docker (or isolated-process-dev in non-production).');
+}
+
+export function evaluatorImage(env: NodeJS.ProcessEnv): string {
+  const raw = (env.EVALUATOR_IMAGE ?? 'devcraft-arena-evaluator:latest').trim();
+  if (!raw || raw.length > 200 || !/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$/.test(raw)) {
+    throw new Error('EVALUATOR_IMAGE must be a valid Docker image reference.');
+  }
+  return raw;
+}
+
+export function loadConfig(): Config {
+  dotenv.config({ quiet: true });
+
+  const portText = process.env.PORT ?? '5003';
+  const port = Number(portText);
+  if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('PORT must be an integer between 1 and 65535.');
+  }
+
+  const nodeEnv = process.env.NODE_ENV ?? 'development';
+  if (nodeEnv !== 'development' && nodeEnv !== 'test' && nodeEnv !== 'staging' && nodeEnv !== 'production') {
+    throw new Error('NODE_ENV must be development, test, staging, or production.');
+  }
+
+  const frontendUrl = URL.parse(process.env.FRONTEND_URL ?? 'http://localhost:5173');
+  if (!frontendUrl || !['http:', 'https:'].includes(frontendUrl.protocol)
+      || frontendUrl.username || frontendUrl.password || frontendUrl.pathname !== '/'
+      || frontendUrl.search || frontendUrl.hash) {
+    throw new Error('FRONTEND_URL must be an HTTP or HTTPS origin.');
+  }
+
+  const mongoUri = process.env.MONGO_URI?.trim();
+  if (!mongoUri) {
+    throw new Error('Set MONGO_URI in the local environment before connecting to MongoDB.');
+  }
+  // The MongoDB driver validates the remaining URI syntax and options before connecting.
+  if (!/^mongodb(?:\+srv)?:\/\/[^/?#]+/.test(mongoUri) || /[<>\s#]/.test(mongoUri)) {
+    throw new Error('MONGO_URI must be a MongoDB connection string with placeholders replaced and special characters encoded.');
+  }
+
+  return { port, mongoUri, nodeEnv, frontendOrigin: frontendUrl.origin };
+}

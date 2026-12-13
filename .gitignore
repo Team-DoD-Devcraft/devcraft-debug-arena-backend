@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.npm-cache/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+*.tsbuildinfo
+coverage/
+.DS_Store
+Thumbs.db
+
+!.env.staging.example
+!.env.production.example

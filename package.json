@@ -1,0 +1,41 @@
+{
+  "name": "devcraft-debug-arena-backend",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Backend for the DevCraft Debug Arena and Leaderboard module",
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "test": "node --import tsx --test tests/*.test.mjs",
+    "import:challenge-drafts": "node --import tsx scripts/import-challenge-drafts.mjs",
+    "import:production-challenges": "node --import tsx scripts/production-challenges.mjs",
+    "benchmark:d14": "node --import tsx scripts/benchmark-d14.mjs",
+    "demo:local": "node --import tsx scripts/local-demo-harness.mjs",
+    "db:check": "tsx src/scripts/check-database.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^4.22.3",
+    "ioredis": "^5.11.1",
+    "jose": "^6.3.1",
+    "mongoose": "^9.13.4",
+    "socket.io": "^4.8.4",
+    "typescript": "~5.9.3"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^4.17.25",
+    "@types/node": "^24.19.5",
+    "ioredis-mock": "^8.13.1",
+    "mongodb-memory-server-core": "^10.4.3",
+    "socket.io-client": "^4.8.4",
+    "tsx": "^4.23.15"
+  }
+}
