@@ -4,23 +4,18 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createApp } from '../src/app.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
 import { DebuggingService } from '../src/arena/service.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
+import { dailyScheduleWindow } from '../src/leaderboard/periods.ts';
 import { BackgroundScheduler } from '../src/jobs/scheduler.ts';
 import { XPService } from '../src/progression/service.ts';
 
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
-
-let replica, db, redis, xpService, leaderboardService, server, origin, key;
+let replica, db, xpService, leaderboardService, server, origin, key;
 const httpFetch = globalThis.fetch;
 const config = identityConfig({
   AUTH_ISSUER: 'lb-issuer',
@@ -66,12 +61,10 @@ before(async () => {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   db = await mongoose.createConnection(replica.getUri('xp_lb_test')).asPromise();
-  redis = createRedisStore('redis://localhost:6392', TestRedis);
-  await redis.connect();
 
   const catalog = new ChallengeCatalog(db);
   xpService = new XPService(db);
-  leaderboardService = new LeaderboardService(db, redis);
+  leaderboardService = new LeaderboardService(db);
   const debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator(), xpService);
   await Promise.all([catalog.initialize(), xpService.initialize(), leaderboardService.initialize(), debuggingService.initialize()]);
 
@@ -84,7 +77,7 @@ before(async () => {
       frontendOrigin: 'https://client.test',
       nodeEnv: 'test',
       identity: config,
-      redis,
+      rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
       requestsPerMinute: 500,
       mongoProbe: async () => {},
       db,
@@ -99,7 +92,6 @@ before(async () => {
 after(async () => {
   globalThis.fetch = httpFetch;
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  await redis?.disconnect();
   try { await db?.close(); } finally { await replica?.stop(); }
 });
 
@@ -205,7 +197,7 @@ test('D06: competition ranks (1,1,3), zero-XP eligible learners, personal rank o
     assert.equal(res.status, 201);
   }
 
-  // Rebuild Redis leaderboard as of 2026-12-03T12:00:00Z (inside week 2026-11-30).
+  // Rebuild MongoDB snapshot as of 2026-12-03T12:00:00Z (inside week 2026-11-30).
   await leaderboardService.rebuild(new Date('2026-12-03T12:00:00.000Z'));
 
   // Weekly board at 2026-12-03 (before 2026-12-07 award): tie-a (100), tie-b (100), third-c (80) -> ranks 1, 1, 3!
@@ -218,8 +210,10 @@ test('D06: competition ranks (1,1,3), zero-XP eligible learners, personal rank o
       { userId: 'tie-b', rank: 1, xp: 100 },
     ],
   );
-  // Personal rank outside top-2 includes zero-XP learner across full population!
-  assert.deepEqual(weeklyTop2.you, { rank: 5, score: 0, xp: 0 });
+  // Personal rank outside top-2 includes zero-XP learners across full population (user-a & zero-z tie at rank 4).
+  assert.deepEqual(weeklyTop2.you, { rank: 4, score: 0, xp: 0 });
+  assert.equal(weeklyTop2.updateIntervalHours, 24);
+  assert.equal(weeklyTop2.scheduleTimezone, 'Asia/Colombo');
 
   // Finalize snapshot for 2026-11-30 after 24h freeze window (2026-12-08T01:00:00Z).
   const snap1 = await leaderboardService.finalizeWeeklySnapshot('2026-11-30', new Date('2026-12-08T01:00:00.000Z'));
@@ -258,23 +252,120 @@ test('D06: competition ranks (1,1,3), zero-XP eligible learners, personal rank o
   assert.equal(rereadV1.body.entries.find(e => e.userId === 'tie-a').xp, 100);
 });
 
-test('D09: Redis outage serves stale snapshot up to 60s, returns 503 after 60s, and rebuild restores from Mongo', async t => {
-  const now = new Date('2026-12-03T12:00:00.000Z');
-  const warm = await leaderboardService.getLeaderboard('global', 'tie-b', 10, now);
-  assert.equal(warm.stale, false);
+test('24-hour Asia/Colombo scheduler: immediate XP stays off snapshot until midnight cutoff, lock prevents duplicates, failed publish keeps prior snapshot', async () => {
+  // Asia/Colombo midnight on 2026-12-10 is 2026-12-09T18:30:00.000Z.
+  const colomboWindow = dailyScheduleWindow(new Date('2026-12-10T01:00:00.000Z'), 'Asia/Colombo', 0, 0);
+  assert.equal(colomboWindow.cutoffAt.toISOString(), '2026-12-09T18:30:00.000Z');
+  assert.equal(colomboWindow.nextScheduledAt.toISOString(), '2026-12-10T18:30:00.000Z');
 
-  await redis.disconnect();
-  const stale = await leaderboardService.getLeaderboard('global', 'tie-b', 10, now);
-  assert.equal(stale.stale, true);
+  // Publish scheduled snapshot for 2026-12-10 midnight Asia/Colombo.
+  const firstPub = await leaderboardService.publishDailySnapshots(new Date('2026-12-10T01:00:00.000Z'));
+  assert.equal(firstPub.published, true);
 
-  const expiredNow = Date.now() + 61_000;
-  t.mock.method(Date, 'now', () => expiredNow);
-  await assert.rejects(leaderboardService.getLeaderboard('global', 'tie-b', 10, now), { status: 503 });
+  // Duplicate scheduled run for same day is idempotent.
+  const dupPub = await leaderboardService.publishDailySnapshots(new Date('2026-12-10T02:00:00.000Z'));
+  assert.equal(dupPub.published, false);
+  assert.equal(dupPub.reason, 'already_published');
 
-  await redis.connect();
-  await leaderboardService.rebuild(now);
-  const recovered = await leaderboardService.getLeaderboard('global', 'tie-b', 10, now);
-  assert.equal(recovered.stale, false);
+  // Award XP immediately AFTER cutoff (at 2026-12-10T10:00:00Z).
+  await api('POST', '/api/v1/xp/events', 'svc-ws', 'producer', 'internal xp:write xp:workspace', {
+    userId: 'zero-z',
+    producer: 'workspace',
+    sourceType: 'workspace',
+    sourceEventId: 'post-cutoff-1',
+    amount: 500,
+    awardedAt: '2026-12-10T10:00:00.000Z',
+  });
+  const progNow = await api('GET', '/api/v1/arena/me/progress', 'zero-z', 'learner', '');
+  assert.equal(progNow.body.totalXp, 500);
+
+  // Between scheduled updates, leaderboard snapshot still shows zero-z at 0 XP.
+  const betweenBoard = await leaderboardService.getLeaderboard('global', 'zero-z', 10, new Date('2026-12-10T12:00:00.000Z'));
+  assert.equal(betweenBoard.you?.xp, 0);
+
+  // Simulate active distributed lock preventing duplicate concurrent instance execution.
+  await db.collection('scheduler_locks').updateOne(
+    { lockKey: 'daily_leaderboard_publish' },
+    { $set: { ownerId: 'other-instance', lockedUntil: new Date('2026-12-11T00:02:00.000Z') } },
+    { upsert: true },
+  );
+  const lockedRun = await leaderboardService.publishDailySnapshots(new Date('2026-12-11T00:00:00.000Z'));
+  assert.equal(lockedRun.published, false);
+  assert.equal(lockedRun.reason, 'locked');
+  await db.collection('scheduler_locks').updateOne(
+    { lockKey: 'daily_leaderboard_publish' },
+    { $set: { lockedUntil: new Date(0) } },
+  );
+
+  // Simulate failed publication: previous valid published snapshot remains intact!
+  const origAgg = xpService.models.XPEvent.aggregate;
+  xpService.models.XPEvent.aggregate = () => { throw new Error('Simulated aggregation fault'); };
+  await assert.rejects(
+    leaderboardService.publishDailySnapshots(new Date('2026-12-11T00:00:00.000Z')),
+    /Simulated aggregation fault/,
+  );
+  xpService.models.XPEvent.aggregate = origAgg;
+  const preserved = await leaderboardService.getLeaderboard('global', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z'));
+  assert.equal(preserved.you?.xp, 0);
+
+  // After next midnight cutoff (2026-12-10T18:30:00Z) succeeds, zero-z jumps to 500 XP!
+  const publications = db.collection('leaderboard_publications');
+  const entries = db.collection('leaderboard_snapshot_entries');
+  await publications.insertOne({
+    publicationId: 'abandoned', generation: 100, scheduleKey: '2026-12-11T00:00', status: 'building',
+  });
+  await entries.insertOne({ publicationId: 'abandoned', period: 'global', userId: 'abandoned' });
+  const restarted = new LeaderboardService(db);
+  await restarted.initialize();
+  const now = new Date('2026-12-11T00:00:00.000Z');
+
+  // A failure after writing entries and the manifest rolls the transaction back.
+  const outbox = xpService.models.OutboxEvent;
+  const originalUpdate = outbox.updateMany;
+  outbox.updateMany = () => { throw new Error('Simulated outbox failure'); };
+  try {
+    await assert.rejects(restarted.publishDailySnapshots(now), /Simulated outbox failure/);
+    assert.equal(await publications.countDocuments({ scheduleKey: '2026-12-11T00:00', status: 'published' }), 0);
+    assert.equal((await restarted.getLeaderboard('global', 'zero-z', 10, now)).you?.xp, 0);
+  } finally {
+    outbox.updateMany = originalUpdate;
+  }
+
+  const runs = await Promise.all([restarted.publishDailySnapshots(now), leaderboardService.publishDailySnapshots(now)]);
+  assert.equal(runs.filter(run => run.published).length, 1);
+  assert.equal(await publications.countDocuments({ scheduleKey: '2026-12-11T00:00', status: 'published' }), 1);
+  assert.equal((await publications.findOne({ publicationId: 'abandoned' })).status, 'failed');
+  assert.equal(await entries.countDocuments({ publicationId: 'abandoned' }), 0);
+  assert.equal((await restarted.publishDailySnapshots(now)).reason, 'already_published');
+  const afterCutoff = await leaderboardService.getLeaderboard('global', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z'));
+  assert.equal(afterCutoff.you?.xp, 500);
+  // fourth-d already holds 510 lifetime XP, including the prior week's 10 XP.
+  assert.deepEqual(afterCutoff.entries.slice(0, 2).map(({ userId, xp, rank }) => ({ userId, xp, rank })), [
+    { userId: 'fourth-d', xp: 510, rank: 1 },
+    { userId: 'zero-z', xp: 500, rank: 2 },
+  ]);
+  assert.equal(afterCutoff.you?.rank, 2);
+
+  // Verify daily, monthly, and badges snapshots also populated.
+  const [dailyBoard, weeklyBoard, monthlyBoard, badgesBoard] = await Promise.all([
+    leaderboardService.getLeaderboard('daily', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z')),
+    leaderboardService.getLeaderboard('weekly', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z')),
+    leaderboardService.getLeaderboard('monthly', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z')),
+    leaderboardService.getLeaderboard('badges', 'zero-z', 10, new Date('2026-12-11T00:00:00.000Z')),
+  ]);
+  assert.equal(dailyBoard.periodKey, '2026-12-10');
+  assert.equal(weeklyBoard.periodKey, '2026-12-07');
+  assert.equal(monthlyBoard.periodKey, '2026-12');
+  assert.equal(dailyBoard.you?.xp, 500);
+  assert.equal(weeklyBoard.you?.rank, 1);
+  assert.equal(weeklyBoard.you?.xp, 500);
+  assert.equal(monthlyBoard.entries.find(row => row.userId === 'fourth-d')?.xp, 510);
+  for (const board of [dailyBoard, weeklyBoard, monthlyBoard, badgesBoard]) {
+    assert.equal(board.lastUpdatedAt, afterCutoff.lastUpdatedAt);
+    assert.equal(board.cutoffAt, '2026-12-10T18:30:00.000Z');
+  }
+  assert.equal(monthlyBoard.you?.xp, 500);
+  assert.equal(badgesBoard.entries.length > 0, true);
 });
 
 test('security and scheduler regression: producer scopes, invalid limits, negative clamp, and scheduler resilience', async () => {
@@ -301,20 +392,20 @@ test('security and scheduler regression: producer scopes, invalid limits, negati
   assert.equal((await api('GET', '/api/v1/arena/sessions?limit=0', 'user-a', 'learner', '')).status, 400);
 
   // BackgroundScheduler tolerates failing ticks and auto-finalizes frozen previous week.
-  let outboxFails = true;
+  let failPublish = true;
   const scheduler = new BackgroundScheduler(
     {
-      flushOutbox: async () => {
-        if (outboxFails) throw new Error('redis down');
-        return 0;
+      publishDailySnapshots: async () => {
+        if (failPublish) throw new Error('transient db error');
+        return { published: false };
       },
-      finalizeWeeklySnapshot: (weekKey, now) => leaderboardService.finalizeWeeklySnapshot(weekKey, now, false),
+      getWeeklySnapshot: (weekKey, version, now) => leaderboardService.getWeeklySnapshot(weekKey, version, now),
     },
     { runRetentionPass: async () => { throw new Error('transient'); } },
   );
-  await scheduler.tickOutbox();
-  outboxFails = false;
-  await scheduler.tickOutbox();
+  await scheduler.tickDailyLeaderboard();
+  failPublish = false;
+  await scheduler.tickDailyLeaderboard();
   await scheduler.tickRetention();
   // On 2026-12-08T01:00:00Z, previous week is 2026-11-30 which froze at 2026-12-08T00:00:00Z.
   await scheduler.tickWeeklySnapshot(new Date('2026-12-08T01:00:00.000Z'));

@@ -5,14 +5,12 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { io as ioClient } from 'socket.io-client';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createApp } from '../src/app.ts';
 import { DebuggingService } from '../src/arena/service.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
 import { XPService } from '../src/progression/service.ts';
@@ -20,11 +18,7 @@ import { RealtimeGateway } from '../src/realtime/gateway.ts';
 import { RetentionService } from '../src/retention/service.ts';
 import { content } from './challenge-fixtures.mjs';
 
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
-
-let replica, db, redis, catalog, xpService, leaderboardService, debuggingService, retentionService, gateway, server, origin, key;
+let replica, db, catalog, xpService, leaderboardService, debuggingService, retentionService, gateway, server, origin, key;
 const httpFetch = globalThis.fetch;
 const curator = 'fixture-curator';
 const config = identityConfig({
@@ -59,8 +53,6 @@ before(async () => {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   db = await mongoose.createConnection(replica.getUri('rt_retention_test')).asPromise();
-  redis = createRedisStore('redis://localhost:6393', TestRedis);
-  await redis.connect();
 
   catalog = new ChallengeCatalog(db, async expected => ({
     ...expected,
@@ -69,7 +61,7 @@ before(async () => {
     referencePassedAll: true,
   }));
   xpService = new XPService(db);
-  leaderboardService = new LeaderboardService(db, redis);
+  leaderboardService = new LeaderboardService(db);
   retentionService = new RetentionService(db);
 
   let proxyTarget;
@@ -80,7 +72,6 @@ before(async () => {
   };
 
   debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator({ timeoutMs: 3000 }), xpService, {
-    onWinSettled: async () => { await leaderboardService.flushOutbox(); },
     realtime: proxy,
   });
 
@@ -100,7 +91,7 @@ before(async () => {
       frontendOrigin: 'https://client.test',
       nodeEnv: 'test',
       identity: config,
-      redis,
+      rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
       requestsPerMinute: 500,
       mongoProbe: async () => {},
       db,
@@ -121,7 +112,6 @@ after(async () => {
   globalThis.fetch = httpFetch;
   await gateway?.close();
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  await redis?.disconnect();
   try { await db?.close(); } finally { await replica?.stop(); }
 });
 
@@ -217,7 +207,15 @@ test('D12: retention expires 14d diagnostics, 30d raw code, compacts 730d XP eve
   await xpService.models.XPEvent.updateMany({ userId: 'ret-user' }, { $set: { awardedAt: oldDate } });
 
   const beforeProfile = await xpService.models.LearnerProfile.findOne({ userId: 'ret-user' }).lean();
-  const report = await retentionService.runRetentionPass(new Date('2026-12-11T00:00:00.000Z'));
+  const reports = await Promise.all([
+    retentionService.runRetentionPass(new Date('2026-12-11T00:00:00.000Z')),
+    retentionService.runRetentionPass(new Date('2026-12-11T00:00:00.000Z')),
+  ]);
+  const report = {
+    purgedDiagnostics: reports.reduce((sum, run) => sum + run.purgedDiagnostics, 0),
+    purgedRawSubmissions: reports.reduce((sum, run) => sum + run.purgedRawSubmissions, 0),
+    compactedEvidenceEvents: reports.reduce((sum, run) => sum + run.compactedEvidenceEvents, 0),
+  };
   assert.ok(report.purgedDiagnostics >= 1);
   assert.ok(report.purgedRawSubmissions >= 1);
   assert.ok(report.compactedEvidenceEvents >= 1);
@@ -232,9 +230,15 @@ test('D12: retention expires 14d diagnostics, 30d raw code, compacts 730d XP eve
 
   // Erasure + post-restore tombstone reapplication.
   await leaderboardService.rebuild();
+  const compactedBoard = await leaderboardService.getLeaderboard('global', 'ret-user');
+  assert.equal(compactedBoard.you.xp, beforeProfile.totalXP);
   const erased = await retentionService.eraseLearner('ret-user', 'gdpr');
   assert.equal(erased.erased, true);
-  await leaderboardService.flushOutbox();
+  const anonymizedBoard = await leaderboardService.getLeaderboard('global', 'ret-user');
+  assert.equal(anonymizedBoard.you, null);
+  assert.equal(anonymizedBoard.lastUpdatedAt, compactedBoard.lastUpdatedAt);
+  assert.ok(anonymizedBoard.entries.some(row => row.displayName === 'Erased learner'));
+  await leaderboardService.publishDailySnapshots(new Date(), { force: true });
 
   const profileErased = await xpService.models.LearnerProfile.findOne({ userId: 'ret-user' }).lean();
   assert.equal(profileErased.eligible, false);

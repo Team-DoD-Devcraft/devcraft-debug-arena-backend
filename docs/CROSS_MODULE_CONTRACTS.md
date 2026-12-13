@@ -36,14 +36,14 @@ All server-to-server endpoints require a central JWT carrying the `service` role
 ## 4. Launchpad (Total XP & Rank Read)
 
 - **Endpoints** (learner JWT):
-  - `GET /api/v1/arena/me/progress` -> `{ totalXp, arenaXp, dailyXp, weeklyXp, monthlyXp, solved, solvedSlugs, activeBadgeCount, streakMilestones }`
-  - `GET /api/v1/leaderboards/global?limit=10` -> `{ items, you: { rank, xp }, totalEligible, stale, asOf }`
+  - `GET /api/v1/arena/me/progress` -> `{ totalXp, arenaXp, dailyXp, weeklyXp, monthlyXp, solved, solvedSlugs, activeBadgeCount, streakMilestones }` (updates immediately on every XP award)
+  - `GET /api/v1/leaderboards/global?limit=10` -> `{ items, you: { rank, xp }, totalEligible, lastUpdatedAt, nextUpdateAt, cutoffAt, scheduleTimezone, updateIntervalHours, stale, asOf }` (reads latest 24-hour published snapshot)
 
 ## 5. Mentorship Weekly Standings & Reward Eligibility
 
 - **Pull endpoint**: `GET /api/v1/internal/mentorship/weekly-rewards/:weekKey` (`curator` or `service` with `rewards:read` / `leaderboard:read` / `leaderboard:write`)
-  - Returns finalized week entitlements (`top_10` -> `20%` discount, `top_25` -> `10%` discount, `participant`/`none` -> `0%`).
-- **Push webhook** (`MENTORSHIP_REWARD_WEBHOOK_URL`): `MentorshipRewardAdapter.publishToMentorship()` posts with `Idempotency-Key` header.
+  - Returns finalized weekly standings (`weekly_snapshots`) with `top_10` -> `20%` discount, `top_25` -> `10%` discount, `participant`/`none` -> `0%`. Daily leaderboard publications do not create new reward entitlements for the same finalized week and version.
+- **Push webhook** (`MENTORSHIP_REWARD_WEBHOOK_URL`): `MentorshipRewardAdapter.publishToMentorship()` sends an `Idempotency-Key` for the finalized week and version. The receiving Mentorship service must honor that key so retries do not issue the same reward twice.
 
 ## 6. Central `USER` Roster Synchronization
 

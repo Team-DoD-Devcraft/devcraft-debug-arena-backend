@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { ChallengeError } from '../challenges/validation.js';
 import { MentorshipRewardAdapter } from '../integrations/mentorship-rewards.js';
 import { authorize } from '../middleware/identity.js';
-import { LEADERBOARD_PERIODS, type LeaderboardPeriod, type LeaderboardService } from './service.js';
+import { LEADERBOARD_PERIODS, type LeaderboardPeriod, type LeaderboardService, type PublishResult } from './service.js';
 
 function route(status: number, run: (req: Request, res: Response) => Promise<unknown>): RequestHandler {
   return (req, res, next) => {
@@ -24,9 +24,18 @@ const domainErrors: ErrorRequestHandler = (error, _req, res, next) => {
   next(error);
 };
 
-export function leaderboardRouters(service: LeaderboardService, authenticate: RequestHandler) {
+export function leaderboardRouters(
+  service: LeaderboardService,
+  authenticate: RequestHandler,
+  options: { allowUnscheduledRebuild?: boolean; onPublished?: (result: PublishResult) => void } = {},
+) {
   const publicRouter = express.Router();
-  publicRouter.use(authenticate, authorize(['learner', 'curator', 'service']));
+  publicRouter.use(authenticate, authorize(['learner', 'curator', 'service']), (_req, res, next) => {
+    res.set('Cache-Control', 'private, no-store');
+    next();
+  });
+
+  publicRouter.get('/schedule', route(200, () => service.getScheduleStatus()));
 
   publicRouter.get('/weekly/snapshots/:weekKey', route(200, req => {
     const rawVersion = req.query.version;
@@ -53,8 +62,16 @@ export function leaderboardRouters(service: LeaderboardService, authenticate: Re
       }
       limit = Number(rawLimit);
     }
+    const rawOffset = req.query.offset;
+    let offset = 0;
+    if (rawOffset !== undefined) {
+      if (typeof rawOffset !== 'string' || !/^\d+$/.test(rawOffset)) {
+        throw new ChallengeError(400, 'Leaderboard offset must be a non-negative integer');
+      }
+      offset = Number(rawOffset);
+    }
     const viewer = res.locals.principal!.access.includes('learner') ? res.locals.principal!.subject : undefined;
-    return service.getLeaderboard(period, viewer, limit);
+    return service.getLeaderboard(period, viewer, limit, new Date(), offset);
   }));
 
   publicRouter.use(domainErrors);
@@ -78,7 +95,9 @@ export function leaderboardRouters(service: LeaderboardService, authenticate: Re
     return service.finalizeWeeklySnapshot(req.params.weekKey!, new Date(), force);
   }));
 
-  internalRouter.post('/rebuild', route(200, () => service.rebuild()));
+  internalRouter.post('/rebuild', route(200, () => service.rebuild(
+    new Date(), options.allowUnscheduledRebuild === true, options.onPublished,
+  )));
 
   internalRouter.use(domainErrors);
 
@@ -107,7 +126,7 @@ export function leaderboardRouters(service: LeaderboardService, authenticate: Re
       }
       version = Number(rawVersion);
     }
-    return mentorshipAdapter.getWeeklyEntitlements(req.params.weekKey!, { version });
+    return mentorshipAdapter.getWeeklyEntitlements(req.params.weekKey!, { version, requireFinalized: version === undefined });
   }));
   mentorshipRouter.use(domainErrors);
 

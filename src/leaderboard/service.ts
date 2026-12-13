@@ -1,16 +1,33 @@
-import type { Connection } from 'mongoose';
+import { randomUUID } from 'node:crypto';
+import type { ClientSession, Connection } from 'mongoose';
 import { ChallengeError } from '../challenges/validation.js';
-import type { RedisStore } from '../config/redis.js';
 import { progressionModels } from '../progression/models.js';
 import { POLICY_VERSION } from '../progression/service.js';
-import { leaderboardModels, type TierName } from './models.js';
-import { parseWeekKey, utcDayKey, utcDayRange, utcMonthKey, utcMonthRange, utcWeekWindow } from './periods.js';
+import { DAILY_LEADERBOARD_LOCK, leaderboardModels, type TierName } from './models.js';
+import {
+  dailyScheduleWindow,
+  parseWeekKey,
+  utcDayKey,
+  utcDayRange,
+  utcMonthKey,
+  utcMonthRange,
+  utcWeekWindow,
+} from './periods.js';
 
 export const LEADERBOARD_PERIODS = ['global', 'daily', 'weekly', 'monthly', 'badges'] as const;
 export type LeaderboardPeriod = (typeof LEADERBOARD_PERIODS)[number];
 
-const GEN_KEY = 'dc:m03:lb:gen';
-const STALE_WINDOW_MS = 60_000;
+export interface LeaderboardScheduleConfig {
+  timeZone: string;
+  hour: number;
+  minute: number;
+}
+
+export const DEFAULT_LEADERBOARD_SCHEDULE: LeaderboardScheduleConfig = {
+  timeZone: 'Asia/Colombo',
+  hour: 0,
+  minute: 0,
+};
 
 export interface LeaderboardEntryDTO {
   rank: number;
@@ -29,20 +46,22 @@ export interface LeaderboardResponse {
   totalEligible: number;
   stale: boolean;
   asOf: string;
+  lastUpdatedAt: string | null;
+  nextUpdateAt: string;
+  cutoffAt: string | null;
+  scheduleTimezone: string;
+  updateIntervalHours: number;
 }
 
-interface CachedBoard {
-  period: LeaderboardPeriod;
-  periodKey: string;
-  ranked: LeaderboardEntryDTO[];
-  totalEligible: number;
-  cachedAt: number;
-}
-
-function zsetKey(gen: string, period: LeaderboardPeriod, periodKey: string): string {
-  return period === 'global' || period === 'badges'
-    ? `dc:m03:lb:g${gen}:${period}`
-    : `dc:m03:lb:g${gen}:${period}:${periodKey}`;
+export interface PublishResult {
+  published: boolean;
+  reason?: 'locked' | 'already_published';
+  publicationId?: string;
+  generation?: number;
+  eligibleCount?: number;
+  cutoffAt?: string;
+  publishedAt?: string;
+  nextUpdateAt?: string;
 }
 
 function assignRanksAndTiers(
@@ -90,15 +109,10 @@ function assignRanksAndTiers(
 export class LeaderboardService {
   private readonly models;
   private readonly progression;
-  private readonly staleCache = new Map<string, CachedBoard>();
-  private generationCounter = 0;
 
   constructor(
     private readonly db: Connection,
-    private readonly redis: Pick<
-      RedisStore,
-      'isReady' | 'get' | 'set' | 'del' | 'expire' | 'zadd' | 'zincrby' | 'zrem' | 'zscore' | 'zrevrangeWithScores' | 'zcount' | 'zcard'
-    >,
+    private readonly schedule: LeaderboardScheduleConfig = DEFAULT_LEADERBOARD_SCHEDULE,
   ) {
     this.models = leaderboardModels(db);
     this.progression = progressionModels(db);
@@ -107,266 +121,263 @@ export class LeaderboardService {
   async initialize(): Promise<void> {
     try {
       await Promise.all(Object.values(this.models).map(model => model.init()));
+      await this.models.SchedulerLock.updateOne(
+        { lockKey: DAILY_LEADERBOARD_LOCK },
+        { $setOnInsert: { ownerId: 'unclaimed', lockedUntil: new Date(0) } },
+        { upsert: true, timestamps: false },
+      );
     } catch {
       throw new Error('Leaderboard storage initialization failed. Check collection and index permissions.');
     }
   }
 
-  async rebuild(now = new Date()): Promise<{ generation: string; eligibleCount: number }> {
-    if (!this.redis.isReady()) {
-      throw new ChallengeError(503, 'Leaderboard cache unavailable');
-    }
-
-    const currentGenText = await this.redis.get(GEN_KEY).catch(() => null);
-    const currentGen = currentGenText && /^\d+$/.test(currentGenText) ? Number(currentGenText) : 0;
-    this.generationCounter = Math.max(this.generationCounter, currentGen) + 1;
-    const nextGen = String(this.generationCounter);
-
-    const day = utcDayRange(now);
-    const week = utcWeekWindow(now);
-    const month = utcMonthRange(now);
-
-    const [profiles, periodAgg] = await Promise.all([
-      this.progression.LearnerProfile.find({ eligible: true }).lean(),
-      this.progression.XPEvent.aggregate<{ _id: { bucket: string; userId: string }; total: number }>([
-        { $match: { awardedAt: { $gte: month.start < week.start ? month.start : week.start } } },
+  private async acquireLock(lockKey: string, ownerId: string, now: Date, ttlMs = 120_000): Promise<boolean> {
+    const lockedUntil = new Date(now.getTime() + ttlMs);
+    try {
+      const acquired = await this.models.SchedulerLock.findOneAndUpdate(
         {
-          $facet: {
-            daily: [
-              { $match: { awardedAt: { $gte: day.start, $lt: day.end } } },
-              { $group: { _id: '$userId', total: { $sum: '$amount' } } },
-            ],
-            weekly: [
-              { $match: { awardedAt: { $gte: week.start, $lt: week.end } } },
-              { $group: { _id: '$userId', total: { $sum: '$amount' } } },
-            ],
-            monthly: [
-              { $match: { awardedAt: { $gte: month.start, $lt: month.end } } },
-              { $group: { _id: '$userId', total: { $sum: '$amount' } } },
-            ],
-          },
+          lockKey,
+          $or: [{ lockedUntil: { $lte: now } }, { ownerId }],
         },
-      ]),
-    ]);
-
-    const facet = (periodAgg[0] ?? {}) as unknown as {
-      daily?: Array<{ _id: string; total: number }>;
-      weekly?: Array<{ _id: string; total: number }>;
-      monthly?: Array<{ _id: string; total: number }>;
-    };
-
-    const dailyMap = new Map((facet.daily ?? []).map(item => [item._id, Math.max(0, item.total)]));
-    const weeklyMap = new Map((facet.weekly ?? []).map(item => [item._id, Math.max(0, item.total)]));
-    const monthlyMap = new Map((facet.monthly ?? []).map(item => [item._id, Math.max(0, item.total)]));
-
-    const globalEntries: Array<{ score: number; member: string }> = [];
-    const dailyEntries: Array<{ score: number; member: string }> = [];
-    const weeklyEntries: Array<{ score: number; member: string }> = [];
-    const monthlyEntries: Array<{ score: number; member: string }> = [];
-    const badgeEntries: Array<{ score: number; member: string }> = [];
-
-    for (const profile of profiles) {
-      const member = profile.userId;
-      globalEntries.push({ member, score: Math.max(0, profile.totalXP) });
-      dailyEntries.push({ member, score: dailyMap.get(member) ?? 0 });
-      weeklyEntries.push({ member, score: weeklyMap.get(member) ?? 0 });
-      monthlyEntries.push({ member, score: monthlyMap.get(member) ?? 0 });
-      badgeEntries.push({ member, score: Math.max(0, profile.activeBadgeCount) });
-    }
-
-    const keys = {
-      global: zsetKey(nextGen, 'global', 'all'),
-      daily: zsetKey(nextGen, 'daily', day.key),
-      weekly: zsetKey(nextGen, 'weekly', week.key),
-      monthly: zsetKey(nextGen, 'monthly', month.key),
-      badges: zsetKey(nextGen, 'badges', 'all'),
-    };
-
-    await Promise.all([
-      this.redis.zadd(keys.global, globalEntries),
-      this.redis.zadd(keys.daily, dailyEntries),
-      this.redis.zadd(keys.weekly, weeklyEntries),
-      this.redis.zadd(keys.monthly, monthlyEntries),
-      this.redis.zadd(keys.badges, badgeEntries),
-    ]);
-
-    // Switch readers atomically to the caught-up generation after all writes complete.
-    await this.redis.set(GEN_KEY, nextGen);
-    await this.redis.set(`dc:m03:lb:g${nextGen}:ready`, '1');
-
-    // Mark pending outbox events up to now as delivered since rebuild caught up from durable records.
-    await this.progression.OutboxEvent.updateMany(
-      { status: 'pending', createdAt: { $lte: now } },
-      { $set: { status: 'delivered', deliveredAt: new Date() } },
-    );
-
-    this.refreshStaleSnapshotsFromData(now, profiles, dailyMap, weeklyMap, monthlyMap);
-
-    return { generation: nextGen, eligibleCount: profiles.length };
-  }
-
-  private refreshStaleSnapshotsFromData(
-    now: Date,
-    profiles: Array<{ userId: string; displayName?: string | null; username?: string | null; totalXP: number; activeBadgeCount: number }>,
-    dailyMap: Map<string, number>,
-    weeklyMap: Map<string, number>,
-    monthlyMap: Map<string, number>,
-  ) {
-    const cachedAt = Date.now();
-    const specs: Array<{ period: LeaderboardPeriod; periodKey: string; scoreFn: (p: typeof profiles[number]) => number }> = [
-      { period: 'global', periodKey: 'all', scoreFn: p => Math.max(0, p.totalXP) },
-      { period: 'daily', periodKey: utcDayKey(now), scoreFn: p => dailyMap.get(p.userId) ?? 0 },
-      { period: 'weekly', periodKey: utcWeekWindow(now).key, scoreFn: p => weeklyMap.get(p.userId) ?? 0 },
-      { period: 'monthly', periodKey: utcMonthKey(now), scoreFn: p => monthlyMap.get(p.userId) ?? 0 },
-      { period: 'badges', periodKey: 'all', scoreFn: p => Math.max(0, p.activeBadgeCount) },
-    ];
-
-    for (const spec of specs) {
-      const ranked = assignRanksAndTiers(
-        profiles.map(p => ({
-          userId: p.userId,
-          displayName: p.displayName ?? p.username ?? p.userId,
-          xp: spec.scoreFn(p),
-        })),
-        profiles.length,
-      ).entries.map(item => ({
-        rank: item.rank,
-        userId: item.userId,
-        displayName: item.displayName,
-        score: item.xp,
-        xp: item.xp,
-        ...(spec.period === 'badges' ? { badges: item.xp } : {}),
-      }));
-
-      this.staleCache.set(`${spec.period}:${spec.periodKey}`, {
-        period: spec.period,
-        periodKey: spec.periodKey,
-        ranked,
-        totalEligible: profiles.length,
-        cachedAt,
-      });
+        { $set: { ownerId, lockedUntil } },
+        { upsert: true, returnDocument: 'after' },
+      );
+      return acquired?.ownerId === ownerId;
+    } catch (err) {
+      if (err && typeof err === 'object' && 'code' in err && (err as { code?: number }).code === 11000) {
+        return false;
+      }
+      throw err;
     }
   }
 
-  async flushOutbox(now = new Date()): Promise<number> {
-    if (!this.redis.isReady()) return 0;
-    const gen = await this.redis.get(GEN_KEY).catch(() => null);
-    if (!gen) {
-      await this.rebuild(now);
-      return 0;
+  private async releaseLock(lockKey: string, ownerId: string): Promise<void> {
+    await this.models.SchedulerLock.updateOne(
+      { lockKey, ownerId },
+      {
+        $set: {
+          lockedUntil: new Date(0),
+        },
+      },
+    ).catch(() => {});
+  }
+
+  private async findPublishedSlot(scheduleKey: string, cutoffAt: Date, session?: ClientSession): Promise<PublishResult | null> {
+    const existing = await this.models.LeaderboardPublication.findOne({
+      status: 'published',
+      $or: [{ scheduleKey }, { cutoffAt: { $gte: cutoffAt } }],
+    }).sort({ cutoffAt: -1 }).session(session ?? null).lean();
+    if (!existing) return null;
+    return {
+      published: false,
+      reason: 'already_published',
+      publicationId: existing.publicationId,
+      generation: existing.generation,
+      eligibleCount: existing.eligiblePopulation,
+      cutoffAt: existing.cutoffAt.toISOString(),
+      publishedAt: existing.publishedAt?.toISOString(),
+      nextUpdateAt: existing.nextScheduledAt.toISOString(),
+    };
+  }
+
+  async publishDailySnapshots(
+    now = new Date(),
+    options: { force?: boolean } = {},
+  ): Promise<PublishResult> {
+    const ownerId = randomUUID();
+    const force = options.force === true;
+    const window = dailyScheduleWindow(now, this.schedule.timeZone, this.schedule.hour, this.schedule.minute);
+    const cutoffAt = force ? now : window.cutoffAt;
+    const scheduleKey = force ? `${window.scheduleKey}:force:${randomUUID()}` : window.scheduleKey;
+
+    if (!force) {
+      const alreadyPublished = await this.findPublishedSlot(scheduleKey, cutoffAt);
+      if (alreadyPublished) return alreadyPublished;
     }
 
-    const pending = await this.progression.OutboxEvent.find({ status: 'pending' })
-      .sort({ createdAt: 1 })
-      .limit(200);
+    const lockKey = DAILY_LEADERBOARD_LOCK;
+    const locked = await this.acquireLock(lockKey, ownerId, now);
+    if (!locked) {
+      return { published: false, reason: 'locked' };
+    }
 
-    let processed = 0;
-    for (const event of pending) {
-      try {
-        if (event.eventType === 'learner.erased') {
-          const day = utcDayKey(now);
-          const week = utcWeekWindow(now).key;
-          const month = utcMonthKey(now);
-          await Promise.all([
-            this.redis.zrem(zsetKey(gen, 'global', 'all'), event.userId),
-            this.redis.zrem(zsetKey(gen, 'daily', day), event.userId),
-            this.redis.zrem(zsetKey(gen, 'weekly', week), event.userId),
-            this.redis.zrem(zsetKey(gen, 'monthly', month), event.userId),
-            this.redis.zrem(zsetKey(gen, 'badges', 'all'), event.userId),
-          ]);
-        } else if (event.eventType === 'xp.recorded') {
-          const payload = event.payload as { amount?: number; awardedAt?: string; activeBadgeCount?: number };
-          const awardedAt = payload.awardedAt ? new Date(payload.awardedAt) : now;
-          const amount = typeof payload.amount === 'number' ? payload.amount : 0;
+    try {
+      return await this.db.transaction<PublishResult>(async session => {
+        if (!force) {
+          const alreadyPublished = await this.findPublishedSlot(scheduleKey, cutoffAt, session);
+          if (alreadyPublished) return alreadyPublished;
+        }
 
-          const profile = await this.progression.LearnerProfile.findOne({ userId: event.userId }).lean();
-          if (profile?.eligible) {
-            const globalKey = zsetKey(gen, 'global', 'all');
-            // Always write authoritative totalXP from Mongo so clamped corrections never produce negative Redis scores.
-            await this.redis.zadd(globalKey, [{ member: event.userId, score: Math.max(0, profile.totalXP) }]);
+        // Recover staging documents left by an interrupted publication from the earlier implementation.
+        const abandoned = await this.models.LeaderboardPublication.find({ status: 'building' })
+          .select({ publicationId: 1 }).session(session).lean();
+        if (abandoned.length) {
+          const publicationId = { $in: abandoned.map(run => run.publicationId) };
+          await this.models.LeaderboardSnapshotEntry.deleteMany({ publicationId }, { session });
+          await this.models.LeaderboardPublication.updateMany({ publicationId }, { $set: { status: 'failed' } }, { session });
+        }
 
-            if (typeof payload.activeBadgeCount === 'number') {
-              await this.redis.zadd(zsetKey(gen, 'badges', 'all'), [
-                { member: event.userId, score: Math.max(0, payload.activeBadgeCount) },
-              ]);
-            }
+        const latestPub = await this.models.LeaderboardPublication.findOne()
+          .sort({ generation: -1 })
+          .select({ generation: 1 })
+          .session(session)
+          .lean();
+        const generation = (latestPub?.generation ?? 0) + 1;
+        const publicationId = `pub-${generation}-${randomUUID().slice(0, 8)}`;
 
-            const eventDay = utcDayKey(awardedAt);
-            const currentDay = utcDayKey(now);
-            if (eventDay === currentDay) {
-              const k = zsetKey(gen, 'daily', currentDay);
-              if (await this.redis.zcard(k) > 0) await this.redis.zincrby(k, amount, event.userId);
-            }
+        const profiles = await this.progression.LearnerProfile.find({ eligible: true }).session(session).lean();
+        const day = utcDayRange(cutoffAt);
+        const week = utcWeekWindow(cutoffAt);
+        const month = utcMonthRange(cutoffAt);
+        const xpInPeriod = (start: Date) => ({
+          $sum: { $cond: [{ $gte: ['$awardedAt', start] }, '$amount', 0] },
+        });
+        const xp = await this.progression.XPEvent.aggregate<{
+          _id: string; global: number; daily: number; weekly: number; monthly: number;
+        }>([
+          { $match: { awardedAt: { $lte: cutoffAt } } },
+          {
+            $group: {
+              _id: '$userId',
+              global: { $sum: { $cond: [{ $eq: [{ $ifNull: ['$compactedAt', null] }, null] }, '$amount', 0] } },
+              daily: xpInPeriod(day.start),
+              weekly: xpInPeriod(week.start),
+              monthly: xpInPeriod(month.start),
+            },
+          },
+        ]).session(session);
+        const badgeAgg = await this.progression.BadgeGrant.aggregate<{ _id: string; count: number }>([
+          {
+            $match: {
+              grantedAt: { $lte: cutoffAt },
+              $or: [{ status: 'active' }, { revokedAt: { $gt: cutoffAt } }],
+            },
+          },
+          { $group: { _id: '$userId', count: { $sum: 1 } } },
+        ]).session(session);
+        const xpMap = new Map(xp.map(row => [row._id, row]));
+        const badgeMap = new Map(badgeAgg.map(row => [row._id, row.count]));
 
-            const eventWeek = utcWeekWindow(awardedAt).key;
-            const currentWeek = utcWeekWindow(now).key;
-            if (eventWeek === currentWeek) {
-              const k = zsetKey(gen, 'weekly', currentWeek);
-              if (await this.redis.zcard(k) > 0) await this.redis.zincrby(k, amount, event.userId);
-            }
+        const specs: Array<{
+          period: LeaderboardPeriod;
+          periodKey: string;
+          scoreFn: (p: (typeof profiles)[number]) => number;
+        }> = [
+          {
+            period: 'global',
+            periodKey: 'all',
+            scoreFn: p => Math.max(0, (p.openingBalanceXP ?? 0) + (xpMap.get(p.userId)?.global ?? 0)),
+          },
+          { period: 'daily', periodKey: day.key, scoreFn: p => Math.max(0, xpMap.get(p.userId)?.daily ?? 0) },
+          { period: 'weekly', periodKey: week.key, scoreFn: p => Math.max(0, xpMap.get(p.userId)?.weekly ?? 0) },
+          { period: 'monthly', periodKey: month.key, scoreFn: p => Math.max(0, xpMap.get(p.userId)?.monthly ?? 0) },
+          {
+            period: 'badges',
+            periodKey: 'all',
+            scoreFn: p => Math.max(0, (p.historicalBadgeCount ?? 0) + (badgeMap.get(p.userId) ?? 0)),
+          },
+        ];
 
-            const eventMonth = utcMonthKey(awardedAt);
-            const currentMonth = utcMonthKey(now);
-            if (eventMonth === currentMonth) {
-              const k = zsetKey(gen, 'monthly', currentMonth);
-              if (await this.redis.zcard(k) > 0) await this.redis.zincrby(k, amount, event.userId);
-            }
+        const docs: Array<Record<string, unknown>> = [];
+        for (const spec of specs) {
+          const ranked = assignRanksAndTiers(
+            profiles.map(p => ({
+              userId: p.userId,
+              displayName: p.displayName ?? p.username ?? p.userId,
+              xp: spec.scoreFn(p),
+            })),
+            profiles.length,
+          );
+          for (const entry of ranked.entries) {
+            docs.push({
+              publicationId,
+              period: spec.period,
+              periodKey: spec.periodKey,
+              userId: entry.userId,
+              displayName: entry.displayName,
+              score: entry.xp,
+              xp: entry.xp,
+              rank: entry.rank,
+              ...(spec.period === 'badges' ? { badges: entry.xp } : {}),
+            });
           }
         }
-        event.status = 'delivered';
-        event.deliveredAt = new Date();
-        await event.save();
-        processed += 1;
-      } catch (err) {
-        event.attempts += 1;
-        event.lastError = err instanceof Error ? err.message : 'Redis sync failed';
-        await event.save();
-        break;
-      }
+
+        if (docs.length > 0) {
+          const chunkSize = 2000;
+          for (let i = 0; i < docs.length; i += chunkSize) {
+            await this.models.LeaderboardSnapshotEntry.insertMany(docs.slice(i, i + chunkSize), { ordered: true, session });
+          }
+        }
+
+        const publishedAt = new Date();
+        // Fencing the commit prevents an expired lease holder from publishing after another worker takes over.
+        const lease = await this.models.SchedulerLock.updateOne(
+          { lockKey, ownerId },
+          { $set: { lockedUntil: new Date(0), lastSuccessAt: publishedAt, lastScheduleKey: scheduleKey } },
+          { session },
+        );
+        if (lease.matchedCount !== 1) throw new ChallengeError(409, 'Leaderboard publication lease changed');
+
+        await this.models.LeaderboardPublication.create([{
+          publicationId,
+          generation,
+          scheduleKey,
+          timeZone: window.timeZone,
+          cutoffAt,
+          publishedAt,
+          nextScheduledAt: window.nextScheduledAt,
+          eligiblePopulation: profiles.length,
+          status: 'published',
+        }], { session });
+        await this.progression.OutboxEvent.updateMany(
+          { status: 'pending', createdAt: { $lte: cutoffAt } },
+          { $set: { status: 'delivered', deliveredAt: publishedAt } },
+          { session },
+        );
+
+        return {
+          published: true,
+          publicationId,
+          generation,
+          eligibleCount: profiles.length,
+          cutoffAt: cutoffAt.toISOString(),
+          publishedAt: publishedAt.toISOString(),
+          nextUpdateAt: window.nextScheduledAt.toISOString(),
+        };
+      }, { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } });
+    } finally {
+      await this.releaseLock(lockKey, ownerId);
     }
-    return processed;
   }
 
-  async syncLearnerInActiveBoard(userId: string, now = new Date()): Promise<void> {
-    if (!this.redis.isReady()) return;
-    const gen = await this.redis.get(GEN_KEY).catch(() => null);
-    if (!gen) return;
-    const profile = await this.progression.LearnerProfile.findOne({ userId }).lean();
-    const keys = [
-      zsetKey(gen, 'global', 'all'),
-      zsetKey(gen, 'daily', utcDayKey(now)),
-      zsetKey(gen, 'weekly', utcWeekWindow(now).key),
-      zsetKey(gen, 'monthly', utcMonthKey(now)),
-      zsetKey(gen, 'badges', 'all'),
-    ];
-    if (!profile || !profile.eligible) {
-      await Promise.all(keys.map(k => this.redis.zrem(k, userId)));
-      return;
-    }
-    const existing = await this.redis.zscore(keys[0]!, userId);
-    if (existing === null) {
-      await Promise.all([
-        this.redis.zadd(keys[0]!, [{ member: userId, score: profile.totalXP }]),
-        this.redis.zadd(keys[1]!, [{ member: userId, score: 0 }]),
-        this.redis.zadd(keys[2]!, [{ member: userId, score: 0 }]),
-        this.redis.zadd(keys[3]!, [{ member: userId, score: 0 }]),
-        this.redis.zadd(keys[4]!, [{ member: userId, score: profile.activeBadgeCount }]),
-      ]);
-    }
+  async rebuild(now = new Date(), force = true, onPublished?: (result: PublishResult) => void) {
+    const res = await this.publishDailySnapshots(now, { force });
+    if (res.reason === 'locked') throw new ChallengeError(409, 'Leaderboard publication in progress');
+    if (res.published) onPublished?.(res);
+    return {
+      generation: String(res.generation ?? 0),
+      publicationId: res.publicationId ?? null,
+      eligibleCount: res.eligibleCount ?? 0,
+      cutoffAt: res.cutoffAt ?? now.toISOString(),
+      publishedAt: res.publishedAt ?? now.toISOString(),
+      nextUpdateAt: res.nextUpdateAt ?? dailyScheduleWindow(now, this.schedule.timeZone, this.schedule.hour, this.schedule.minute).nextScheduledAt.toISOString(),
+    };
   }
 
-  private periodKeyFor(period: LeaderboardPeriod, now: Date): string {
-    switch (period) {
-      case 'global':
-      case 'badges':
-        return 'all';
-      case 'daily':
-        return utcDayKey(now);
-      case 'weekly':
-        return utcWeekWindow(now).key;
-      case 'monthly':
-        return utcMonthKey(now);
-    }
+  async getScheduleStatus(now = new Date()) {
+    const window = dailyScheduleWindow(now, this.schedule.timeZone, this.schedule.hour, this.schedule.minute);
+    const latest = await this.models.LeaderboardPublication.findOne({ status: 'published' })
+      .sort({ generation: -1 })
+      .lean();
+    return {
+      timeZone: this.schedule.timeZone,
+      updateIntervalHours: 24,
+      lastUpdatedAt: latest?.publishedAt ? latest.publishedAt.toISOString() : null,
+      cutoffAt: latest?.cutoffAt ? latest.cutoffAt.toISOString() : null,
+      nextUpdateAt: window.nextScheduledAt.toISOString(),
+      publicationId: latest?.publicationId ?? null,
+    };
   }
 
   async getLeaderboard(
@@ -374,157 +385,98 @@ export class LeaderboardService {
     viewerUserId?: string,
     limit = 100,
     now = new Date(),
+    offset = 0,
   ): Promise<LeaderboardResponse> {
     if (!LEADERBOARD_PERIODS.includes(period)) {
       throw new ChallengeError(400, 'Unsupported leaderboard period');
     }
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new ChallengeError(400, 'Leaderboard limit must be between 1 and 100');
     }
-
-    const periodKey = this.periodKeyFor(period, now);
-    const cacheKey = `${period}:${periodKey}`;
-
-    if (this.redis.isReady()) {
-      try {
-        let gen = await this.redis.get(GEN_KEY);
-        const ready = gen ? await this.redis.get(`dc:m03:lb:g${gen}:ready`) : null;
-        let key = gen ? zsetKey(gen, period, periodKey) : '';
-        if (!gen || !ready || (period !== 'global' && period !== 'badges' && (await this.redis.zcard(key)) === 0)) {
-          const rebuilt = await this.rebuild(now);
-          gen = rebuilt.generation;
-          key = zsetKey(gen, period, periodKey);
-        } else {
-          await this.flushOutbox(now);
-        }
-
-        const totalEligible = await this.redis.zcard(key);
-        const entries = await this.readTopWithDeterministicTies(key, limit, period);
-        let you: { rank: number; score: number; xp: number } | null = null;
-        if (viewerUserId) {
-          const viewerScore = await this.redis.zscore(key, viewerUserId);
-          if (viewerScore !== null) {
-            const strictlyHigher = await this.redis.zcount(key, `(${viewerScore}`, '+inf');
-            you = { rank: strictlyHigher + 1, score: viewerScore, xp: viewerScore };
-          }
-        }
-
-        // Update stale fallback cache whenever we serve a full-enough snapshot.
-        const fullTop = limit === 100 ? entries : await this.readTopWithDeterministicTies(key, 100, period);
-        this.staleCache.set(cacheKey, {
-          period,
-          periodKey,
-          ranked: fullTop,
-          totalEligible,
-          cachedAt: Date.now(),
-        });
-
-        return {
-          period,
-          periodKey,
-          entries,
-          you,
-          totalEligible,
-          stale: false,
-          asOf: now.toISOString(),
-        };
-      } catch {
-        // Fall through to stale snapshot check on Redis failure.
-      }
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw new ChallengeError(400, 'Leaderboard offset must be a non-negative integer');
     }
 
-    const cached = this.staleCache.get(cacheKey);
-    if (cached && Date.now() - cached.cachedAt <= STALE_WINDOW_MS) {
-      const sliced = cached.ranked.slice(0, limit);
-      const foundYou = viewerUserId ? cached.ranked.find(item => item.userId === viewerUserId) : undefined;
+    const window = dailyScheduleWindow(now, this.schedule.timeZone, this.schedule.hour, this.schedule.minute);
+    const latest = await this.models.LeaderboardPublication.findOne({ status: 'published' })
+      .sort({ generation: -1 })
+      .lean();
+
+    const periodKey = period === 'global' || period === 'badges'
+      ? 'all'
+      : period === 'daily'
+        ? utcDayKey(latest?.cutoffAt ?? now)
+        : period === 'weekly'
+          ? utcWeekWindow(latest?.cutoffAt ?? now).key
+          : utcMonthKey(latest?.cutoffAt ?? now);
+
+    if (!latest) {
       return {
         period,
         periodKey,
-        entries: sliced,
-        you: foundYou ? { rank: foundYou.rank, score: foundYou.score, xp: foundYou.xp } : null,
-        totalEligible: cached.totalEligible,
+        entries: [],
+        you: null,
+        totalEligible: 0,
         stale: true,
-        asOf: new Date(cached.cachedAt).toISOString(),
+        asOf: now.toISOString(),
+        lastUpdatedAt: null,
+        nextUpdateAt: window.nextScheduledAt.toISOString(),
+        cutoffAt: null,
+        scheduleTimezone: this.schedule.timeZone,
+        updateIntervalHours: 24,
       };
     }
 
-    throw new ChallengeError(503, 'Leaderboard service unavailable');
+    const [rows, viewerEntry] = await Promise.all([
+      this.models.LeaderboardSnapshotEntry.find({ publicationId: latest.publicationId, period })
+        .sort({ rank: 1, userId: 1 })
+        .skip(offset)
+        .limit(limit)
+        .lean(),
+      viewerUserId
+        ? this.models.LeaderboardSnapshotEntry.findOne({
+            publicationId: latest.publicationId,
+            period,
+            userId: viewerUserId,
+          }).lean()
+        : Promise.resolve(null),
+    ]);
+
+    const publishedIso = (latest.publishedAt ?? now).toISOString();
+    return {
+      period,
+      periodKey,
+      entries: rows.map(row => ({
+        rank: row.rank,
+        userId: row.userId,
+        displayName: row.displayName,
+        score: row.score,
+        xp: row.xp,
+        ...(period === 'badges' ? { badges: row.badges ?? row.score } : {}),
+      })),
+      you: viewerEntry ? { rank: viewerEntry.rank, score: viewerEntry.score, xp: viewerEntry.xp } : null,
+      totalEligible: latest.eligiblePopulation,
+      stale: latest.cutoffAt < window.cutoffAt,
+      asOf: publishedIso,
+      lastUpdatedAt: publishedIso,
+      nextUpdateAt: window.nextScheduledAt.toISOString(),
+      cutoffAt: latest.cutoffAt.toISOString(),
+      scheduleTimezone: latest.timeZone,
+      updateIntervalHours: 24,
+    };
   }
 
-  private async readTopWithDeterministicTies(
-    key: string,
-    limit: number,
-    period: LeaderboardPeriod,
-  ): Promise<LeaderboardEntryDTO[]> {
-    const rawSlice = await this.redis.zrevrangeWithScores(key, 0, limit - 1);
-    if (rawSlice.length === 0) return [];
-
-    // Ensure equal-score ties are sorted ascending by userId even across the cutoff boundary.
-    const minScore = rawSlice[rawSlice.length - 1]!.score;
-    const strictlyAboveCount = await this.redis.zcount(key, `(${minScore}`, '+inf');
-    const tiedCount = await this.redis.zcount(key, minScore, minScore);
-
-    let orderedRaw = rawSlice;
-    if (strictlyAboveCount + tiedCount > rawSlice.length) {
-      const extended = await this.redis.zrevrangeWithScores(key, 0, strictlyAboveCount + tiedCount - 1);
-      orderedRaw = extended;
-    }
-
-    // Group by score descending, then sort each tie group by userId ascending.
-    const groups: Array<{ score: number; members: string[] }> = [];
-    for (const item of orderedRaw) {
-      const lastGroup = groups[groups.length - 1];
-      if (!lastGroup || lastGroup.score !== item.score) {
-        groups.push({ score: item.score, members: [item.member] });
-      } else {
-        lastGroup.members.push(item.member);
-      }
-    }
-
-    const flattened: Array<{ member: string; score: number; rank: number }> = [];
-    let indexOffset = 0;
-    for (const group of groups) {
-      group.members.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-      const rank = indexOffset + 1;
-      for (const member of group.members) {
-        flattened.push({ member, score: group.score, rank });
-        if (flattened.length >= limit) break;
-      }
-      indexOffset += group.members.length;
-      if (flattened.length >= limit) break;
-    }
-
-    const profiles = await this.progression.LearnerProfile.find({
-      userId: { $in: flattened.map(f => f.member) },
-    }).lean();
-    const profileMap = new Map(profiles.map(p => [p.userId, p]));
-
-    return flattened.map(item => {
-      const profile = profileMap.get(item.member);
-      return {
-        rank: item.rank,
-        userId: item.member,
-        displayName: profile?.displayName ?? profile?.username ?? item.member,
-        score: item.score,
-        xp: item.score,
-        ...(period === 'badges' ? { badges: item.score } : {}),
-      };
-    });
-  }
-
-  async computeWeeklyStandings(weekKey: string) {
+  async computeWeeklyStandings(weekKey: string, session?: ClientSession) {
     const window = parseWeekKey(weekKey);
     if (!window) {
       throw new ChallengeError(400, 'Invalid weekKey (expected Monday YYYY-MM-DD)');
     }
 
-    const [profiles, weeklyAgg] = await Promise.all([
-      this.progression.LearnerProfile.find({ eligible: true }).lean(),
-      this.progression.XPEvent.aggregate<{ _id: string; total: number }>([
-        { $match: { awardedAt: { $gte: window.start, $lt: window.end } } },
-        { $group: { _id: '$userId', total: { $sum: '$amount' } } },
-      ]),
-    ]);
+    const profiles = await this.progression.LearnerProfile.find({ eligible: true }).session(session ?? null).lean();
+    const weeklyAgg = await this.progression.XPEvent.aggregate<{ _id: string; total: number }>([
+      { $match: { awardedAt: { $gte: window.start, $lt: window.end } } },
+      { $group: { _id: '$userId', total: { $sum: '$amount' } } },
+    ]).session(session ?? null);
 
     const xpMap = new Map(weeklyAgg.map(item => [item._id, Math.max(0, item.total)]));
     const computed = assignRanksAndTiers(
@@ -548,8 +500,10 @@ export class LeaderboardService {
   }
 
   async finalizeWeeklySnapshot(weekKey: string, now = new Date(), force = false) {
-    const standings = await this.computeWeeklyStandings(weekKey);
-    if (!force && now.getTime() < standings.freezeAt.getTime()) {
+    const window = parseWeekKey(weekKey);
+    if (!window) throw new ChallengeError(400, 'Invalid weekKey (expected Monday YYYY-MM-DD)');
+    if (!force && now < window.freezeAt) {
+      const standings = await this.computeWeeklyStandings(weekKey);
       return {
         weekKey: standings.weekKey,
         periodStart: standings.periodStart,
@@ -566,6 +520,11 @@ export class LeaderboardService {
     }
 
     return this.db.transaction(async session => {
+      // Serialize finalized versions and use the same write fence as erasures.
+      await this.models.SchedulerLock.updateOne(
+        { lockKey: DAILY_LEADERBOARD_LOCK }, { $inc: { privacyRevision: 1 } }, { session },
+      );
+      const standings = await this.computeWeeklyStandings(weekKey, session);
       const latest = await this.models.WeeklySnapshot.findOne({ weekKey })
         .sort({ version: -1 })
         .session(session);

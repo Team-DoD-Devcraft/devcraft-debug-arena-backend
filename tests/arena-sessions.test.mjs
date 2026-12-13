@@ -4,24 +4,18 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createApp } from '../src/app.ts';
 import { DebuggingService } from '../src/arena/service.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { suiteDigest } from '../src/challenges/certification.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
 import { XPService } from '../src/progression/service.ts';
 import { content } from './challenge-fixtures.mjs';
 
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
-
-let replica, db, redis, catalog, xpService, leaderboardService, debuggingService, server, origin, key;
+let replica, db, catalog, xpService, leaderboardService, debuggingService, server, origin, key;
 const httpFetch = globalThis.fetch;
 const curator = 'fixture-curator';
 const config = identityConfig({
@@ -91,15 +85,11 @@ before(async () => {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   db = await mongoose.createConnection(replica.getUri('arena_sessions_test')).asPromise();
-  redis = createRedisStore('redis://localhost:6391', TestRedis);
-  await redis.connect();
 
   catalog = new ChallengeCatalog(db, async expected => passedCert(expected));
   xpService = new XPService(db);
-  leaderboardService = new LeaderboardService(db, redis);
-  debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator({ timeoutMs: 3000 }), xpService, {
-    onWinSettled: async () => { await leaderboardService.flushOutbox(); },
-  });
+  leaderboardService = new LeaderboardService(db);
+  debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator({ timeoutMs: 3000 }), xpService);
 
   await Promise.all([
     catalog.initialize(),
@@ -120,7 +110,7 @@ before(async () => {
       frontendOrigin: 'https://client.test',
       nodeEnv: 'test',
       identity: config,
-      redis,
+      rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
       requestsPerMinute: 500,
       mongoProbe: async () => {},
       db,
@@ -135,7 +125,6 @@ before(async () => {
 after(async () => {
   globalThis.fetch = httpFetch;
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  await redis?.disconnect();
   try { await db?.close(); } finally { await replica?.stop(); }
 });
 

@@ -1,13 +1,13 @@
-# Deployment & Infrastructure Guide (`Task C`, `D09`, `D11`)
+# Deployment & Infrastructure Guide (MongoDB-Only, 24h Leaderboards)
 
 ## 1. Environment Separation Matrix
 
-| Environment | `NODE_ENV` | Command | Database | Redis | Evaluator | Central Auth |
+| Environment | `NODE_ENV` | Command | Database | Leaderboard Refresh | Evaluator | Central Auth |
 |---|---|---|---|---|---|---|
-| **Local Demo** | `development` (refuses `staging`/`production`) | `npm run demo:local` | Disposable `MongoMemoryReplSet` | `ioredis-mock` | `IsolatedProcessEvaluator` (seeded fixtures only) | Ephemeral ES256 JWKS |
-| **Development** | `development` | `npm run dev` | MongoDB Atlas (`devcraft_debug_arena`) | `redis://127.0.0.1:6379` | `docker` (or `isolated-process-dev` opt-in) | Optional (returns 503 if blank) |
-| **Staging** | `staging` | `npm run build && npm start` | MongoDB Atlas (`devcraft_debug_arena`) | `rediss://...` TLS required | `EVALUATOR_MODE=docker` enforced | Required (HTTPS JWKS) |
-| **Production** | `production` | `npm run build && npm start` | MongoDB Atlas (`devcraft_debug_arena`) | `rediss://...` TLS required | `EVALUATOR_MODE=docker` enforced | Required (HTTPS JWKS) |
+| **Local Demo** | `development` (refuses `staging`/`production`) | `npm run demo:local` | Disposable `MongoMemoryReplSet` | Initial snapshot + curator rebuild demo | `IsolatedProcessEvaluator` (seeded fixtures only) | Ephemeral ES256 JWKS |
+| **Development** | `development` | `npm run dev` | MongoDB Atlas (`devcraft_debug_arena`) | 24h midnight `Asia/Colombo` scheduler | `docker` (or `isolated-process-dev` opt-in) | Optional (503 if blank) |
+| **Staging** | `staging` | `npm run build && npm start` | MongoDB Atlas (`devcraft_debug_arena`) | 24h midnight `Asia/Colombo` scheduler | `EVALUATOR_MODE=docker` enforced | Required (HTTPS JWKS) |
+| **Production** | `production` | `npm run build && npm start` | MongoDB Atlas (`devcraft_debug_arena`) | 24h midnight `Asia/Colombo` scheduler | `EVALUATOR_MODE=docker` enforced | Required (HTTPS JWKS) |
 
 ## 2. Build & Start Commands
 
@@ -18,39 +18,37 @@ npm run typecheck
 npm run build
 npm start
 ```
-Or via container (`Dockerfile`):
-```sh
-docker build -t devcraft-arena-api:latest .
-docker build -f Dockerfile.evaluator -t devcraft-arena-evaluator:latest .
-```
 
 ### Frontend (`devcraft`)
 ```sh
 npm ci
-npx tsc --noEmit
+npx tsc --noEmit -p tsconfig.json
 npm run lint
 npm run build
 ```
-Set `VITE_ARENA_API_URL=https://api.devcraft.example` before `npm run build` so REST calls and Socket.IO target the deployed backend.
+Set `VITE_ARENA_API_URL=https://api.devcraft.example` before `npm run build`.
 
-## 3. Managed MongoDB Atlas & Redis TLS Setup
+## 3. Atlas, rate limits and publication schedule
 
-### MongoDB Atlas
-- Target database: `devcraft_debug_arena` (selected explicitly in `src/config/database.ts`).
-- Ensure replica set URI (`mongodb+srv://...`) is configured in `MONGO_URI` with IP allowlist and least-privilege DB user.
-- Verify read-only connectivity without mutating records: `npm run db:check`.
+Use a transaction-capable MongoDB Atlas replica set. Supply `MONGO_URI` through the deployment environment and grant the application user access to `devcraft_debug_arena`, including the permissions needed to initialize collections and indexes. Verify networking, TLS and the Atlas IP access list. `npm run db:check` checks connectivity and database selection. Startup also initializes storage.
 
-### Managed Redis 7 (TLS)
-1. Provision a Redis `7.x` instance with TLS enabled (for example Upstash, Redis Cloud, AWS ElastiCache with in-transit encryption, or Azure Cache for Redis).
-2. Copy the `rediss://` connection string (not `redis://`) into `REDIS_URL`.
-3. Keep `REDIS_TLS_REJECT_UNAUTHORIZED=true` (default in `src/config/redis.ts`, enforces `TLSv1.2+`).
-4. Verify `/api/health/ready` returns `200 {"status":"ready"}` (checks MongoDB 3s ping + Redis 2s ping in parallel).
+MongoDB stores request counters in `rate_limit_counters`. The atomic update enforces the 60-second window even if the TTL cleanup has yet to run. Express keys counters by direct peer IP, so confirm the effective limit at your gateway if it concentrates client traffic. Counter-store failures return HTTP 503.
 
-## 4. Production Evaluator & Reverse Proxy Requirements
+The default publication slot is **00:00 Asia/Colombo every 24 hours**, equivalent to **18:30 UTC on the preceding date**. Set `LEADERBOARD_TIMEZONE`, `LEADERBOARD_PUBLISH_HOUR` and `LEADERBOARD_PUBLISH_MINUTE` to configure the local slot. Daily, weekly and monthly rankings use **UTC calendar periods**. The day and month begin at 00:00 UTC, and the week begins Monday at 00:00 UTC. The snapshot scores use the UTC period containing the scheduled cutoff.
 
-- **Evaluator Host**: Linux host with Docker daemon running `devcraft-arena-evaluator:latest`. `DockerEvaluator` launches ephemeral containers with `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--memory=128m`, `--cpus=0.5`, `--pids-limit=64`, and non-root UID `65534`. Never mount `/var/run/docker.sock` inside untrusted containers.
-- **Socket.IO & CORS**: Set `FRONTEND_URL` to the exact HTTPS frontend origin. Configure your reverse proxy (Nginx/ALB/Cloudflare) to forward WebSocket `Upgrade` and `Connection` headers on `/socket.io/*` with sticky sessions if running multiple API replicas.
-- **Health Endpoints**:
-  - `GET /api/health` -> `200 {"status":"ok"}` (liveness, exempt from rate limiting).
-  - `GET /api/health/ready` -> `200 {"status":"ready"}` or `503 {"status":"unavailable"}`.
-- **Templates**: Use [.env.example](../.env.example), [.env.staging.example](../.env.staging.example), and [.env.production.example](../.env.production.example). Never commit `.env` files.
+The scheduler checks on startup and once per minute. Following downtime, it runs the latest due slot and retains the prior snapshot until the transaction commits. The MongoDB lease and unique schedule key coordinate publishers. The internal rebuild endpoint follows the same schedule in deployed environments. The isolated demo permits a curator to publish on demand.
+
+## 4. Production runtime
+
+- Run Node.js 24 on a Linux host with the Docker daemon and the built `devcraft-arena-evaluator:latest` image from `Dockerfile.evaluator`. Staging and production enforce `EVALUATOR_MODE=docker`.
+- Supply the central JWT issuer, audience, HTTPS JWKS endpoint and authorized role/scope mappings. Set the backend `FRONTEND_URL` to the browser origin and the frontend `VITE_ARENA_API_URL` to the backend origin.
+- Run one API instance for in-process Socket.IO delivery. A multi-instance rollout needs cross-instance event delivery and a verified polling affinity configuration.
+- `GET /api/health` reports process liveness. `GET /api/health/ready` reports MongoDB readiness and returns HTTP 503 if the database ping fails. Both probes bypass rate limiting.
+
+Use the checked-in [development](../.env.example), [staging](../.env.staging.example) and [production](../.env.production.example) templates. Keep secrets in the deployment environment.
+
+## 5. Verification and release limits
+
+- The disposable MongoDB demo smoke check passed. Run it with `npm run demo:local -- --smoke`. The local D14 harness also published snapshots for 10,000 seeded learners during a short smoke run.
+- Staging evidence is still pending for Atlas failover and permissions, sustained D14 performance and storage growth, live Linux Docker isolation, and the Central identity, roster, certification, Workspace, Dojo and Mentorship integrations.
+- Verify the Mentorship consumer applies the week-and-version idempotency key on retries. [Implementation and verification status](IMPLEMENTATION_STATUS.md)

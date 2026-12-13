@@ -1,159 +1,160 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createServer as createTcpServer } from 'node:net';
-import { createInterface } from 'node:readline';
-import RedisMock from 'ioredis-mock';
-import { Redis } from 'ioredis';
+import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
+import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
 import { createApp } from '../src/app.ts';
 import { verifyDatabase } from '../src/config/database.ts';
-import { createRedisStore, redisUrl } from '../src/config/redis.ts';
-import { requestsPerMinute } from '../src/config/env.ts';
+import { leaderboardScheduleConfig, requestsPerMinute } from '../src/config/env.ts';
 import { shutdown } from '../src/lifecycle.ts';
+import { createMongoRateLimiter } from '../src/middleware/rate-limit.ts';
 import { listen } from './http.mjs';
 
-// The emulator runs the Lua script and shares keys between clients in this process.
-// Its connection flag is boolean while ioredis exposes a status string.
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
+async function openRateLimitDatabases(t, clientCount = 1) {
+  const replica = await MongoMemoryReplSet.create({
+    binary: {
+      version: '7.0.24',
+      downloadDir: fileURLToPath(new URL('../.npm-cache/mongodb-binaries', import.meta.url)),
+    },
+    replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
+  });
+  const uri = replica.getUri('rate_limit_test');
+  const databases = Array.from({ length: clientCount }, () => mongoose.createConnection(uri));
+  t.after(async () => {
+    try { await Promise.all(databases.map(db => db.close())); } finally { await replica.stop(); }
+  });
+  return Promise.all(databases.map(db => db.asPromise()));
 }
 
-test('the real Redis client fails closed on a broken loopback connection and shuts down', async t => {
-  const broken = createTcpServer(socket => socket.destroy());
-  broken.listen(0, '127.0.0.1');
-  await once(broken, 'listening');
-  t.after(() => new Promise(resolve => broken.close(resolve)));
-  const store = createRedisStore('redis://127.0.0.1:' + broken.address().port);
-  try {
-    await store.connect();
-    await assert.rejects(store.verify());
-    await assert.rejects(store.consume('fixture', 60));
-  } finally {
-    await store.disconnect();
-  }
-});
+test('MongoDB rate limiter atomically enforces window limits and expires before TTL cleanup', async t => {
+  const [db] = await openRateLimitDatabases(t);
 
-test('ioredis reconnects after a dropped socket and stops reconnecting on shutdown', { timeout: 7000 }, async t => {
-  const connections = [];
-  const reconnectProbe = Promise.withResolvers();
-  const allowRecovery = Promise.withResolvers();
-  const readyAgain = Promise.withResolvers();
-  class ObservedRedis extends Redis {
-    constructor(...args) {
-      super(...args);
-      this.once('ready', () => this.once('ready', readyAgain.resolve));
-    }
-  }
-  // This loopback peer implements only the ASCII Redis handshake, PING and QUIT.
-  // Hold the second handshake to check readiness while the client is reconnecting.
-  const peer = createTcpServer(socket => {
-    connections.push(socket);
-    const reconnect = connections.length > 1;
-    let expected = 0;
-    let args = [];
-    const lines = createInterface({ input: socket, crlfDelay: Infinity });
-    lines.on('line', line => {
-      if (line.startsWith('*')) { expected = Number(line.slice(1)); args = []; return; }
-      if (line.startsWith('$')) return;
-      args.push(line);
-      if (args.length !== expected) return;
-      switch (args[0].toLowerCase()) {
-        case 'info':
-          if (reconnect) {
-            reconnectProbe.resolve();
-            allowRecovery.promise.then(() => socket.write('$0\r\n\r\n'));
-          } else socket.write('$0\r\n\r\n');
-          break;
-        case 'ping': socket.write('+PONG\r\n'); break;
-        case 'client': socket.write('+OK\r\n'); break;
-        case 'quit': socket.end('+OK\r\n'); break;
-        default: socket.write('-ERR unsupported test command\r\n');
-      }
-    });
-  });
-  peer.listen(0, '127.0.0.1');
-  await once(peer, 'listening');
-  const store = createRedisStore('redis://127.0.0.1:' + peer.address().port, ObservedRedis);
-  t.after(async () => {
-    allowRecovery.resolve();
-    await store.disconnect();
-    for (const socket of connections) socket.destroy();
-    await new Promise(resolve => peer.close(resolve));
-  });
-  await store.connect();
-  await store.verify();
-  connections[0].destroy();
-  await reconnectProbe.promise;
-  await assert.rejects(store.verify());
-  await assert.rejects(store.consume('fixture', 60));
-  allowRecovery.resolve();
-  await readyAgain.promise;
-  await store.verify();
-  const closed = once(connections[1], 'close');
-  await store.disconnect();
-  await closed;
-  await assert.rejects(store.verify());
-  await new Promise(resolve => setTimeout(resolve, 200));
-  assert.equal(connections.length, 2);
-});
+  const limiter = createMongoRateLimiter(db);
+  await limiter.initialize();
 
-test('failed Redis QUIT still releases the connection', async () => {
-  class RefusesQuit extends TestRedis {
-    constructor(...args) {
-      super(...args);
-      this.quit = async () => { throw new Error('QUIT failed'); };
-    }
-  }
-  const store = createRedisStore('redis://localhost:6004', RefusesQuit);
-  await store.connect();
-  await store.verify();
-  await assert.rejects(store.disconnect(), /QUIT failed/);
-  await assert.rejects(store.verify());
-});
-
-test('Redis connects, pings, shares an expiring counter, and disconnects', async t => {
-  const store = createRedisStore('redis://localhost:6001', TestRedis);
-  t.after(store.disconnect);
-  await assert.rejects(store.verify());
-  await store.connect();
-  await store.verify();
-  const hits = await Promise.all(Array.from({ length: 4 }, () => store.consume('fixture', 60)));
+  const t0 = new Date('2026-12-13T12:00:00.000Z');
+  const hits = await Promise.all(Array.from({ length: 4 }, () => limiter.consume('client-key-1', 60, t0)));
   assert.deepEqual(hits.map(hit => hit.count).sort(), [1, 2, 3, 4]);
   for (const hit of hits) assert.ok(hit.retryAfter > 0 && hit.retryAfter <= 60);
-  const peer = createRedisStore('redis://localhost:6001', TestRedis);
-  await peer.connect();
-  t.after(peer.disconnect);
-  assert.equal((await peer.consume('fixture', 60)).count, 5);
-  await store.disconnect();
-  await assert.rejects(store.consume('fixture', 60));
-  await assert.rejects(store.verify());
+
+  // Before MongoDB TTL deletes the doc, passing `t0 + 61s` resets count atomically to 1.
+  const tExpired = new Date(t0.getTime() + 61_000);
+  const reset = await limiter.consume('client-key-1', 60, tExpired);
+  assert.equal(reset.count, 1);
+  assert.equal(reset.retryAfter, 60);
 });
 
-test('rate limiting returns 429 with Retry-After and recovers after expiry', async t => {
-  const store = createRedisStore('redis://localhost:6002', TestRedis);
-  await store.connect();
-  t.after(store.disconnect);
-  const app = createApp({ frontendOrigin: 'https://client.test', redis: store, nodeEnv: 'test',
-    requestsPerMinute: 2, mongoProbe: async () => {} });
+test('HTTP rate limiting returns 429 with Retry-After and recovers after window reset', async t => {
+  const counts = new Map();
+  let windowEnd = Date.now() + 60_000;
+  const app = createApp({
+    frontendOrigin: 'https://client.test',
+    nodeEnv: 'test',
+    requestsPerMinute: 2,
+    mongoProbe: async () => {},
+    rateLimiter: {
+      consume: async key => {
+        if (Date.now() >= windowEnd) {
+          counts.clear();
+          windowEnd = Date.now() + 60_000;
+        }
+        const next = (counts.get(key) ?? 0) + 1;
+        counts.set(key, next);
+        return { count: next, retryAfter: Math.max(1, Math.ceil((windowEnd - Date.now()) / 1000)) };
+      },
+    },
+  });
   const { base } = await listen(t, app);
-  const request = (path, ip) => fetch(base + path, { headers: { 'X-Forwarded-For': ip } });
-  assert.equal((await request('/api/unknown', '192.0.2.1')).status, 404);
-  assert.equal((await request('/api/unknown', '192.0.2.2')).status, 404);
-  const limited = await request('/api/unknown', '192.0.2.3');
+  const request = path => fetch(base + path);
+  assert.equal((await request('/api/unknown')).status, 404);
+  assert.equal((await request('/api/unknown')).status, 404);
+  const limited = await request('/api/unknown');
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers.get('retry-after')) > 0);
   assert.equal((await fetch(base + '/api/health/ready')).status, 200);
   const later = Date.now() + 61_000;
   t.mock.method(Date, 'now', () => later);
-  assert.equal((await request('/api/unknown', '192.0.2.4')).status, 404);
+  assert.equal((await request('/api/unknown')).status, 404);
 });
 
-test('liveness, dual dependency readiness, and fail-closed API behavior', async t => {
-  const store = createRedisStore('redis://localhost:6003', TestRedis);
+test('HTTP rate limiting fails closed when the counter store rejects', async t => {
+  const consume = t.mock.fn(async () => ({ count: 1, retryAfter: 60 }));
+  const app = createApp({
+    frontendOrigin: 'https://client.test',
+    nodeEnv: 'test',
+    requestsPerMinute: 2,
+    rateLimiter: { consume },
+  });
+  const { base } = await listen(t, app);
+  assert.equal((await fetch(base + '/api/unknown')).status, 404);
+
+  consume.mock.mockImplementation(async () => { throw new Error('private counter-store error'); });
+  const blocked = await fetch(base + '/api/unknown');
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.headers.get('retry-after'), '3');
+  assert.deepEqual(await blocked.json(), { error: 'Service unavailable' });
+  assert.equal(consume.mock.callCount(), 2);
+  assert.equal((await fetch(base + '/api/health')).status, 200);
+});
+
+test('HTTP rate limiting ignores spoofed X-Forwarded-For addresses', async t => {
+  const [db] = await openRateLimitDatabases(t);
+  await createMongoRateLimiter(db).initialize();
+  const app = createApp({
+    frontendOrigin: 'https://client.test',
+    nodeEnv: 'test',
+    requestsPerMinute: 2,
+    db,
+  });
+  assert.equal(app.get('trust proxy'), false);
+  const { base } = await listen(t, app);
+  const request = address => fetch(base + '/api/unknown', { headers: { 'X-Forwarded-For': address } });
+
+  assert.equal((await request('192.0.2.1')).status, 404);
+  assert.equal((await request('192.0.2.2')).status, 404);
+  const limited = await request('192.0.2.3');
+  assert.equal(limited.status, 429);
+  assert.deepEqual(await limited.json(), { error: 'Too many requests' });
+});
+
+test('independent API instances share a rate-limit quota through MongoDB', async t => {
+  const [firstDb, secondDb] = await openRateLimitDatabases(t, 2);
+  assert.notEqual(firstDb.getClient(), secondDb.getClient());
+  await createMongoRateLimiter(firstDb).initialize();
+  await createMongoRateLimiter(secondDb).initialize();
+
+  const options = {
+    frontendOrigin: 'https://client.test',
+    nodeEnv: 'test',
+    requestsPerMinute: 2,
+  };
+  const first = await listen(t, createApp({ ...options, db: firstDb }));
+  const second = await listen(t, createApp({ ...options, db: secondDb }));
+  const request = instance => fetch(instance.base + '/api/unknown');
+
+  assert.equal((await request(first)).status, 404);
+  assert.equal((await request(second)).status, 404);
+  for (const instance of [first, second]) {
+    const limited = await request(instance);
+    assert.equal(limited.status, 429);
+    const retryAfter = Number(limited.headers.get('retry-after'));
+    assert.ok(retryAfter > 0 && retryAfter <= 60);
+    assert.deepEqual(await limited.json(), { error: 'Too many requests' });
+  }
+});
+
+test('liveness, MongoDB-only readiness, and fail-closed API behavior', async t => {
   let mongoReady = true;
-  const app = createApp({ frontendOrigin: 'https://client.test', redis: store, nodeEnv: 'test',
-    requestsPerMinute: 120, mongoProbe: async () => { if (!mongoReady) throw new Error('sensitive detail'); } });
+  const app = createApp({
+    frontendOrigin: 'https://client.test',
+    nodeEnv: 'test',
+    requestsPerMinute: 120,
+    rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
+    mongoProbe: async () => {
+      if (!mongoReady) throw new Error('sensitive detail');
+    },
+  });
   const { base } = await listen(t, app);
   const probe = async (path, status, body) => {
     const res = await fetch(base + path);
@@ -161,17 +162,16 @@ test('liveness, dual dependency readiness, and fail-closed API behavior', async 
     assert.deepEqual(await res.json(), body);
   };
   await probe('/api/health', 200, { status: 'ok' });
-  await probe('/api/health/ready', 503, { status: 'unavailable' });
-  await probe('/api/auth/me', 503, { error: 'Service unavailable' });
-  await store.connect();
-  t.after(store.disconnect);
   await probe('/api/health/ready', 200, { status: 'ready' });
   await probe('/api/auth/me', 503, { error: 'Identity unavailable' });
   mongoReady = false;
   await probe('/api/health/ready', 503, { status: 'unavailable' });
   await probe('/api/health', 200, { status: 'ok' });
-  const invalid = await fetch(base + '/api/unknown', { method: 'POST',
-    headers: { 'Content-Type': 'application/json' }, body: '{' });
+  const invalid = await fetch(base + '/api/unknown', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{',
+  });
   assert.equal(invalid.status, 400);
   assert.deepEqual(await invalid.json(), { error: 'Invalid JSON body' });
 });
@@ -199,7 +199,7 @@ test('Mongo health checks the selected database and performs a bounded ping', as
   await assert.rejects(verifyDatabase(), /unavailable/);
 });
 
-test('graceful shutdown drains an active request before releasing both stores', async t => {
+test('graceful shutdown drains an active request before releasing MongoDB', async t => {
   let finish;
   const started = Promise.withResolvers();
   const events = [];
@@ -209,29 +209,23 @@ test('graceful shutdown drains an active request before releasing both stores', 
   });
   const request = fetch(base);
   await started.promise;
-  const closing = shutdown(server, async () => { events.push('redis'); }, async () => { events.push('mongo'); });
+  const closing = shutdown(server, async () => { events.push('mongo'); });
   assert.deepEqual(events, []);
   finish();
   await closing;
   assert.equal(await (await request).text(), 'done');
-  assert.deepEqual(events, ['response', 'redis', 'mongo']);
+  assert.deepEqual(events, ['response', 'mongo']);
   assert.equal(server.listening, false);
 });
 
-test('shutdown attempts Mongo cleanup even when Redis reports an error', async t => {
-  const { server } = await listen(t, () => {});
-  server.close();
-  await once(server, 'close');
-  const mongo = t.mock.fn(async () => {});
-  await assert.rejects(shutdown(server, async () => { throw new Error('redis'); }, mongo), /shutdown failed/);
-  assert.equal(mongo.mock.callCount(), 1);
-});
-
-test('configuration rejects unsafe Redis URLs and invalid rate limits', () => {
-  assert.equal(redisUrl({ REDIS_URL: 'redis://127.0.0.1:6379' }), 'redis://127.0.0.1:6379');
-  assert.throws(() => redisUrl({ NODE_ENV: 'production', REDIS_URL: 'redis://localhost' }));
-  assert.throws(() => redisUrl({ REDIS_URL: 'rediss://example.test?tls=false' }));
-  assert.throws(() => redisUrl({}));
+test('configuration validates leaderboard schedule defaults and rate limits', () => {
+  assert.deepEqual(leaderboardScheduleConfig({}), { timeZone: 'Asia/Colombo', hour: 0, minute: 0 });
+  assert.deepEqual(
+    leaderboardScheduleConfig({ LEADERBOARD_TIMEZONE: 'UTC', LEADERBOARD_PUBLISH_HOUR: '6', LEADERBOARD_PUBLISH_MINUTE: '30' }),
+    { timeZone: 'UTC', hour: 6, minute: 30 },
+  );
+  assert.throws(() => leaderboardScheduleConfig({ LEADERBOARD_TIMEZONE: 'Invalid/Zone' }));
+  assert.throws(() => leaderboardScheduleConfig({ LEADERBOARD_PUBLISH_HOUR: '24' }));
   assert.equal(requestsPerMinute(), 120);
   for (const invalid of ['0', '-1', '10.5', 'infinite']) assert.throws(() => requestsPerMinute(invalid));
 });

@@ -1,6 +1,6 @@
 # DevCraft Debug Arena Backend
 
-The Module 03 service uses Node.js 24, Express 4, TypeScript and Mongoose. MongoDB Atlas is the permanent data store. Redis 7 supplies shared API rate limits. The React frontend lives in a separate repository. [Owner-approved architecture decisions](docs/APPROVED_ARCHITECTURE_DECISIONS.md)
+Module 03 uses Node.js 24, Express 4, TypeScript and Mongoose. MongoDB Atlas is the sole application database for challenges, sessions, progression, rate limits, and leaderboard snapshots. The React frontend lives in a separate repository. [Deployment guide](docs/DEPLOYMENT.md) ? [Proposed SRS amendment](docs/PROPOSED_SRS_AMENDMENT.md)
 
 ## Local setup
 
@@ -13,16 +13,17 @@ The Module 03 service uses Node.js 24, Express 4, TypeScript and Mongoose. Mongo
 
 3. If `.env` is missing, copy `.env.example` to `.env`. In PowerShell, run `if (!(Test-Path .env)) { Copy-Item .env.example .env }`. On macOS or Linux, run `cp -n .env.example .env`.
 4. Set `MONGO_URI` in your local `.env` to the team's Atlas connection string. Use a database user with access to `devcraft_debug_arena` and an IP on the Atlas access list. Percent-encode special characters in the username or password. Keep credentials in your local environment.
-5. Add `REDIS_URL` from the example to an existing local environment. With Docker Compose available, run `docker compose up -d --wait redis` to start development Redis on loopback. Run `docker compose down` to stop it. Production requires a private TLS Redis endpoint from the deployment owner.
+5. For a self-contained demo, use `npm run demo:local` from the backend repository. The demo starts a disposable local MongoDB replica set and reads its seeded data there. The smoke check is `npm run demo:local -- --smoke`.
 
 | Variable | Local value | Purpose |
 | --- | --- | --- |
 | `PORT` | `5003` | HTTP listener port |
 | `MONGO_URI` | Your Atlas connection string | Required for server startup. Mongoose selects `devcraft_debug_arena` explicitly. |
-| `NODE_ENV` | `development` | Accepts `development`, `test`, or `production` |
+| `NODE_ENV` | `development` | Accepts `development`, `test`, `staging`, `production` |
 | `FRONTEND_URL` | `http://localhost:5173` | Browser origin permitted by CORS |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | Development Compose service. Use a provider-issued `rediss://` URL with scoped access in production. |
-| `RATE_LIMIT_PER_MINUTE` | `120` | Shared fixed-window quota per client IP, starting with its first request. |
+| `RATE_LIMIT_PER_MINUTE` | `120` | Shared 60-second quota per client IP, starting with its first request. |
+| `LEADERBOARD_TIMEZONE` | `Asia/Colombo` | Timezone for the daily publication schedule. |
+| `LEADERBOARD_PUBLISH_HOUR`, `LEADERBOARD_PUBLISH_MINUTE` | `0`, `0` | Local time of the publication slot. |
 
 ## Challenge management
 
@@ -30,7 +31,9 @@ Curators can create versioned challenge drafts, manage private behavioral test s
 
 ## Arena, XP, leaderboards, and real-time API
 
-Learners can start timed 3-heart debugging sessions, submit code fixes for Docker container evaluation (`--network=none`, `--read-only`, `--cap-drop=ALL`, `<= 3000 ms`, `<= 128 MB`), earn XP bounties and distinct-solve badges, query Redis-backed global/daily/weekly/monthly/badge leaderboards, and receive real-time session updates over Socket.IO 4.x. Build the evaluator container image with `docker build -f Dockerfile.evaluator -t devcraft-arena-evaluator:latest .` (requires Docker Desktop + WSL2 on Windows 11). If Docker is unavailable, submissions fail safely as `infra_error` without executing untrusted code on the host. External services (`workspace`, `dojo`) can post idempotent XP events and Dojo 7-day streak bonuses. See [Arena and Leaderboard API](docs/ARENA_AND_LEADERBOARD_API.md), [Evaluator Security](docs/EVALUATOR_SECURITY.md), and the [SRS Compliance Matrix](docs/SRS_COMPLIANCE_MATRIX.md).
+Learners can start timed 3-heart debugging sessions, submit code fixes for Docker container evaluation (`--network=none`, `--read-only`, `--cap-drop=ALL`, `<= 3000 ms`, `<= 128 MB`), earn XP bounties and distinct-solve badges, query MongoDB snapshots for global, daily, weekly, monthly and badge leaderboards, and receive real-time session updates over Socket.IO 4.x. Build the evaluator container image with `docker build -f Dockerfile.evaluator -t devcraft-arena-evaluator:latest .` on a Docker-capable Linux runner. If Docker is unavailable, submissions fail safely as `infra_error` without executing untrusted code on the host. External services (`workspace`, `dojo`) can post idempotent XP events and Dojo 7-day streak bonuses. See [Arena and Leaderboard API](docs/ARENA_AND_LEADERBOARD_API.md), [Evaluator Security](docs/EVALUATOR_SECURITY.md), and the [SRS Compliance Matrix](docs/SRS_COMPLIANCE_MATRIX.md).
+
+A new leaderboard snapshot is scheduled every 24 hours at midnight `Asia/Colombo` by default. Daily, weekly, and monthly ranking periods use UTC calendar boundaries, with weeks starting Monday. Personal XP, badges and session results update immediately. The leaderboard shows the published snapshot and its timestamps. [API details](docs/ARENA_AND_LEADERBOARD_API.md)
 
 ## Identity and authorization
 
@@ -48,7 +51,7 @@ Central identity supplies values for the following settings. Local development m
 
 ## Rate limits
 
-API requests share counters in Redis across backend replicas. One Lua operation increments a namespaced counter, sets its 60-second expiry on creation, and reads the retry interval. Excess requests receive 429 with `Retry-After`; unavailable Redis returns 503. Health probes remain reachable during Redis outages. Browser CORS preflights are handled by CORS middleware. The API uses the direct peer IP with Express proxy trust disabled. If deployed behind a gateway, the gateway shares a bucket until trusted proxy addresses and forwarding behavior are configured for that deployment. [Redis counter pattern](https://redis.io/docs/latest/commands/incr/)
+API requests share MongoDB counters keyed by the direct peer IP. An atomic update increments or resets the 60-second window. The TTL index removes expired counters. Excess requests receive HTTP 429 with `Retry-After`. Counter-store failures return HTTP 503. Health probes and CORS preflights bypass this limit. Express proxy trust is disabled, so traffic through a common proxy can share one counter.
 
 ## Verify Atlas connectivity
 
@@ -60,7 +63,7 @@ Run `npm run db:check` from the repository root. It uses the same connection set
 npm run dev
 ```
 
-The development server watches for source changes. Restart it after editing `.env`. Startup waits for a successful MongoDB ping before opening HTTP. Redis connects in the background and retries after disconnects. Ctrl+C or SIGTERM drains active HTTP requests for up to five seconds and closes Redis and Mongoose.
+The development server watches for source changes. Restart it after editing `.env`. Startup verifies MongoDB connectivity and initializes application storage before opening HTTP. Shutdown closes the realtime gateway, drains HTTP with a five-second connection cutoff, and releases Mongoose.
 
 To type-check, compile, and run the compiled server, use the following commands. Type-checking and compilation work without a `.env` file or an Atlas connection.
 
@@ -81,9 +84,9 @@ Open `http://localhost:5003/api/health` or send `GET /api/health`. A running API
 
 This endpoint checks that the HTTP service is responding. Unknown routes return HTTP 404 with a JSON error.
 
-`GET /api/health/ready` checks the selected MongoDB database with a three-second ping and Redis with a two-second command timeout in parallel. It returns HTTP 200 with `{"status":"ready"}` when both pass, or HTTP 503 with `{"status":"unavailable"}` when either fails. The HTTP process remains live through dependency outages. The standalone `db:check` remains MongoDB-only.
+`GET /api/health/ready` pings the selected MongoDB database with a three-second timeout. It returns HTTP 200 with `{"status":"ready"}` on success or HTTP 503 with `{"status":"unavailable"}` on failure. Liveness remains available through dependency outages.
 
-The automated tests start loopback HTTP servers, generate ephemeral signing keys, emulate Redis commands and Lua, and mock MongoDB health probes. Challenge persistence tests use a disposable local replica set with a cached MongoDB test binary. They require no provider credentials or Atlas test records.
+The automated tests use loopback HTTP servers, ephemeral signing keys and disposable MongoDB replica sets. They use the cached MongoDB binary when available and require no Atlas test records or provider credentials. [Verification status](docs/IMPLEMENTATION_STATUS.md)
 
 ## Source layout
 
@@ -106,9 +109,8 @@ src/
     database.ts          Mongoose connection and database selection
     env.ts               Environment loading and validation
     identity.ts          External token contract and access mappings
-    redis.ts             Redis connection, ping, rate-limit Lua, and ZSET store
   jobs/
-    scheduler.ts         Background outbox reconciliation, weekly snapshot, and opt-in retention loops
+    scheduler.ts         Daily snapshot publication, weekly finalization, and optional retention
   evaluator/
     types.ts             CodeEvaluator and EvaluationResult contracts
     docker-evaluator.ts  Hardened Docker container supervisor and host judge orchestrator
@@ -122,14 +124,14 @@ src/
     xp-producers.ts      Guided Workspace & Theory Dojo XP ingestion adapters
     mentorship-rewards.ts Weekly leaderboard entitlement & Mentorship webhook adapter
   leaderboard/
-    models.ts            Versioned WeeklySnapshot schema
-    periods.ts           UTC day, Monday-to-Monday week, and month helpers
-    service.ts           Redis ZSET rankings, ties, stale fallback, weekly snapshots
+    models.ts            Publication, ranked entry, lease, and weekly snapshot schemas
+    periods.ts           UTC ranking periods and configured publication schedule
+    service.ts           Snapshot publication, competition ranks, and weekly rewards
     routes.ts            Public leaderboard, snapshot, rebuild, and mentorship reward endpoints
   middleware/
     errors.ts            JSON error and 404 handlers
     identity.ts          JWT authentication and role/scope authorization
-    rate-limit.ts        Redis-backed HTTP admission control
+    rate-limit.ts        MongoDB-backed HTTP admission control
   progression/
     models.ts            LearnerProfile, ChallengeSolve, XPEvent, BadgeGrant, OutboxEvent
     service.ts           Append-only XP ledger, idempotency, badges, and streaks
@@ -146,5 +148,5 @@ src/
 ```
 
 Operational helpers outside `src/`:
-- `Dockerfile`, `compose.yaml`, `docs/DEPLOYMENT.md` — production Node 24 containerization and TLS Redis setup
+- `Dockerfile`, `compose.yaml`, `docs/DEPLOYMENT.md` — Node 24 containerization, evaluator image and Atlas deployment
 - `scripts/benchmark-d14.mjs` (`npm run benchmark:d14`) — D14 throughput, top-100 read latency, Socket.IO fan-out, and availability harness

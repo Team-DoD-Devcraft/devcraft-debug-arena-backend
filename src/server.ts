@@ -10,18 +10,19 @@ import {
   evaluatorImage,
   evaluatorMode,
   evaluatorTimeoutMs,
+  leaderboardScheduleConfig,
   loadConfig,
   optionalServiceUrl,
   requestsPerMinute,
 } from './config/env.js';
 import { identityConfig } from './config/identity.js';
-import { createRedisStore, redisUrl } from './config/redis.js';
 import { createHttpCertificationProvider } from './evaluator/certification-provider.js';
 import { DockerEvaluator } from './evaluator/docker-evaluator.js';
 import { IsolatedProcessEvaluator } from './evaluator/sandbox.js';
 import { BackgroundScheduler } from './jobs/scheduler.js';
-import { LeaderboardService } from './leaderboard/service.js';
+import { LeaderboardService, type PublishResult } from './leaderboard/service.js';
 import { shutdown } from './lifecycle.js';
+import { createMongoRateLimiter } from './middleware/rate-limit.js';
 import { XPService } from './progression/service.js';
 import { RealtimeGateway } from './realtime/gateway.js';
 import { RetentionService } from './retention/service.js';
@@ -33,18 +34,19 @@ async function start(): Promise<void> {
   const timeoutMs = evaluatorTimeoutMs(process.env.EVALUATOR_TIMEOUT_MS);
   const mode = evaluatorMode(process.env);
   const image = evaluatorImage(process.env);
+  const schedule = leaderboardScheduleConfig(process.env);
   const certUrl = certificationUrl(process.env);
   optionalServiceUrl(process.env, 'CENTRAL_ROSTER_URL');
   optionalServiceUrl(process.env, 'MENTORSHIP_REWARD_WEBHOOK_URL');
   const certToken = process.env.CERTIFICATION_AUTH_TOKEN?.trim() || undefined;
-  const redis = createRedisStore(redisUrl(process.env));
 
   const catalog = new ChallengeCatalog(
     mongoose.connection,
     certUrl ? createHttpCertificationProvider(certUrl, certToken) : undefined,
   );
   const xpService = new XPService(mongoose.connection);
-  const leaderboardService = new LeaderboardService(mongoose.connection, redis);
+  const leaderboardService = new LeaderboardService(mongoose.connection, schedule);
+  const rateLimiter = createMongoRateLimiter(mongoose.connection);
   const evaluator = mode === 'isolated-process-dev'
     ? (() => {
         console.warn('WARNING: EVALUATOR_MODE=isolated-process-dev is active (host child process, not OS-container isolated).');
@@ -60,15 +62,24 @@ async function start(): Promise<void> {
     },
   };
 
+  const onLeaderboardPublished = ({ publicationId, publishedAt, nextUpdateAt }: PublishResult) => {
+    gateway?.publishLeaderboardUpdated({ publicationId, publishedAt, nextUpdateAt });
+  };
   const debuggingService = new DebuggingService(mongoose.connection, evaluator, xpService, {
-    onWinSettled: async () => {
-      await leaderboardService.flushOutbox().catch(() => {});
-    },
     realtime: realtimeProxy,
   });
 
   const app = createApp(
-    { ...config, redis, identity, requestsPerMinute: limit, db: mongoose.connection, realtime: realtimeProxy },
+    {
+      ...config,
+      identity,
+      requestsPerMinute: limit,
+      db: mongoose.connection,
+      rateLimiter,
+      leaderboardSchedule: schedule,
+      onLeaderboardPublished,
+      realtime: realtimeProxy,
+    },
     { catalog, xpService, leaderboardService, debuggingService, retentionService },
   );
   // Register Express on the HTTP server before attaching Socket.IO so Socket.IO intercepts /socket.io cleanly.
@@ -92,11 +103,12 @@ async function start(): Promise<void> {
       xpService.initialize(),
       debuggingService.initialize(),
       leaderboardService.initialize(),
+      rateLimiter.initialize?.(),
     ]);
     if (stopping) return;
-    void redis.connect();
     const scheduler = new BackgroundScheduler(leaderboardService, retentionService, {
       enableRetention: process.env.ENABLE_RETENTION_SCHEDULER === 'true',
+      onLeaderboardPublished,
     });
     scheduler.start();
     server.listen(config.port);
@@ -109,12 +121,12 @@ async function start(): Promise<void> {
     console.log(`DevCraft Debug Arena API listening on port ${config.port}`);
     await stopped;
     scheduler.stop();
-  } finally {
-    await shutdown(server, redis.disconnect, disconnectDatabase, () => gateway ? gateway.close() : Promise.resolve());
+    await shutdown(server, disconnectDatabase, () => (gateway ? gateway.close() : Promise.resolve()));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : 'Server startup failed.');
+    process.exitCode = 1;
+    await disconnectDatabase().catch(() => {});
   }
 }
 
-start().catch((error: unknown) => {
-  console.error(error instanceof Error ? error.message : 'Backend startup failed.');
-  process.exitCode = 1;
-});
+start();

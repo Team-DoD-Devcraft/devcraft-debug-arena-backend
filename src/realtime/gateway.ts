@@ -151,6 +151,14 @@ export class RealtimeGateway implements SessionRealtimePublisher {
     this.io.to(`session:${sessionId}`).emit(eventName, envelope);
   }
 
+  publishLeaderboardUpdated(payload: { publicationId?: string; publishedAt?: string; nextUpdateAt?: string }): void {
+    this.io.emit('leaderboard.updated', {
+      eventId: randomUUID(),
+      serverTime: new Date().toISOString(),
+      ...payload,
+    });
+  }
+
   async close(): Promise<void> {
     for (const timer of this.expiryTimers) {
       clearTimeout(timer);

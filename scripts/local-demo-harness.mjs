@@ -3,25 +3,26 @@
  * DevCraft Debug Arena & Leaderboard frontend + backend.
  *
  * SAFETY GUARANTEES:
- * - Refuses to run when NODE_ENV === 'production'.
+ * - Refuses to run in staging or production.
  * - Never reads .env or connects to MONGO_URI / shared MongoDB Atlas.
- * - Uses disposable local MongoMemoryReplSet + ioredis-mock + ephemeral ES256 JWKS.
+ * - Uses disposable local MongoMemoryReplSet and ephemeral ES256 JWKS.
  * - Only runs deterministic seeded challenges in an isolated local process.
  */
+import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
+import { io } from 'socket.io-client';
 import { createApp } from '../src/app.ts';
 import { DebuggingService } from '../src/arena/service.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
+import { createMongoRateLimiter } from '../src/middleware/rate-limit.ts';
 import { XPService } from '../src/progression/service.ts';
 import { RealtimeGateway } from '../src/realtime/gateway.ts';
 
@@ -29,13 +30,8 @@ if (process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'staging')
   throw new Error('local-demo-harness.mjs is strictly for local development and cannot run in staging or production.');
 }
 
-class DemoRedis extends RedisMock {
-  get status() {
-    return this.connected ? 'ready' : 'end';
-  }
-}
-
-const port = Number(process.env.DEMO_PORT || '5003');
+const smoke = process.argv.includes('--smoke');
+const port = smoke ? 0 : Number(process.env.DEMO_PORT || '5003');
 const frontendOrigin = process.env.FRONTEND_URL || 'http://localhost:5173';
 
 const key = await generateKeyPair('ES256');
@@ -90,8 +86,6 @@ const replica = await MongoMemoryReplSet.create({
 });
 
 const db = await mongoose.createConnection(replica.getUri('demo_arena_local')).asPromise();
-const redis = createRedisStore('redis://127.0.0.1:6399', DemoRedis);
-await redis.connect();
 
 const catalog = new ChallengeCatalog(db, async expected => ({
   ...expected,
@@ -100,7 +94,8 @@ const catalog = new ChallengeCatalog(db, async expected => ({
   referencePassedAll: true,
 }));
 const xpService = new XPService(db);
-const leaderboardService = new LeaderboardService(db, redis);
+const leaderboardService = new LeaderboardService(db);
+const rateLimiter = createMongoRateLimiter(db);
 
 let gateway;
 const proxy = {
@@ -110,9 +105,6 @@ const proxy = {
 };
 
 const debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator({ timeoutMs: 3000 }), xpService, {
-  onWinSettled: async () => {
-    await leaderboardService.flushOutbox();
-  },
   realtime: proxy,
 });
 
@@ -121,6 +113,7 @@ await Promise.all([
   xpService.initialize(),
   debuggingService.initialize(),
   leaderboardService.initialize(),
+  rateLimiter.initialize?.(),
 ]);
 
 const curator = 'demo-curator';
@@ -217,41 +210,85 @@ await xpService.recordExternalAward({
   amount: 240,
   awardedAt: new Date().toISOString(),
 }, 'demo-producer', 'workspace');
-await leaderboardService.flushOutbox();
-await leaderboardService.rebuild();
+await leaderboardService.publishDailySnapshots(new Date(), { force: true });
 
 const app = createApp({
-  redis,
   identity,
   frontendOrigin,
+  nodeEnv: 'development',
+  allowUnscheduledLeaderboardRebuild: true,
+  onLeaderboardPublished: ({ publicationId, publishedAt, nextUpdateAt }) => {
+    gateway?.publishLeaderboardUpdated({ publicationId, publishedAt, nextUpdateAt });
+  },
   requestsPerMinute: 1000,
   db,
+  rateLimiter,
   mongoProbe: async () => db.db.command({ ping: 1 }),
   realtime: proxy,
 }, { catalog, xpService, leaderboardService, debuggingService });
 
 const server = createServer(app);
 gateway = new RealtimeGateway(server, db, frontendOrigin, identity);
-server.listen(port);
+server.listen(port, '127.0.0.1');
 await once(server, 'listening');
 
-const learnerToken = await makeToken('demo-learner-1', 'learner');
-console.log('');
-console.log('=== DevCraft Debug Arena: Local Demo Harness Ready ===');
-console.log(`Backend API + Socket.IO : http://localhost:${port}`);
-console.log(`Allowed Frontend Origin : ${frontendOrigin}`);
-console.log('Storage                 : Isolated MongoMemoryReplSet + ioredis-mock (Atlas untouched)');
-console.log('');
-console.log('Paste this once in Browser DevTools Console on http://localhost:5173 to sign in:');
-console.log(`sessionStorage.setItem('devcraft_access_token', '${learnerToken}'); window.dispatchEvent(new CustomEvent('devcraft_auth_token_changed'));`);
-console.log('');
+async function shutdown() {
+  await gateway.close();
+  try { await db.close(); } finally { await replica.stop(); }
+}
 
-const shutdown = async () => {
-  server.close();
-  await redis.quit().catch(() => {});
-  await db.close().catch(() => {});
-  await replica.stop().catch(() => {});
-  process.exit(0);
-};
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+const origin = 'http://127.0.0.1:' + server.address().port;
+const learnerToken = await makeToken('demo-learner-1', 'learner');
+const curatorToken = await makeToken('demo-curator', 'curator');
+
+if (smoke) {
+  const socket = io(origin, {
+    auth: { token: learnerToken },
+    autoConnect: false,
+    reconnection: false,
+    timeout: 5000,
+  });
+  const signal = AbortSignal.timeout(10_000);
+  const request = (path, token, method = 'GET') => fetch(origin + path, {
+    method, signal, headers: token ? { Authorization: 'Bearer ' + token } : {},
+  });
+  try {
+    const ready = await request('/api/health/ready');
+    assert.equal(ready.status, 200);
+    const global = '/api/v1/leaderboards/global';
+    const rebuild = '/api/v1/internal/leaderboards/rebuild';
+    const before = await request(global, learnerToken).then(response => response.json());
+    assert.equal(before.you.xp, 0);
+    assert.equal(before.entries[0].xp, 240);
+    assert.equal(before.scheduleTimezone, 'Asia/Colombo');
+    assert.equal((await request(rebuild, learnerToken, 'POST')).status, 403);
+    const connected = once(socket, 'connect', { signal });
+    socket.connect();
+    await connected;
+    const update = once(socket, 'leaderboard.updated', { signal });
+    const [response, [event]] = await Promise.all([request(rebuild, curatorToken, 'POST'), update]);
+    assert.equal(response.status, 200);
+    const publication = await response.json();
+    assert.equal(event.publicationId, publication.publicationId);
+    assert.equal((await request(global, learnerToken).then(result => result.json())).lastUpdatedAt, event.publishedAt);
+    console.log('Local demo smoke passed: isolated MongoDB readiness, seeded rankings, curator authorization, and Socket.IO publication.');
+  } finally {
+    socket.disconnect();
+    await shutdown();
+  }
+} else {
+  console.log('');
+  console.log('=== DevCraft Debug Arena: Local Demo Harness Ready ===');
+  console.log('Backend API + Socket.IO : ' + origin);
+  console.log('Allowed Frontend Origin : ' + frontendOrigin);
+  console.log('Storage                 : Disposable local MongoDB replica set');
+  console.log('');
+  console.log('Paste this once in Browser DevTools Console on http://localhost:5173 to sign in:');
+  console.log("sessionStorage.setItem('devcraft_access_token', '" + learnerToken + "'); window.dispatchEvent(new CustomEvent('devcraft_auth_token_changed'));");
+  console.log('');
+  console.log('Simulate a daily leaderboard publication with the curator token:');
+  console.log('curl -X POST ' + origin + '/api/v1/internal/leaderboards/rebuild -H "Authorization: Bearer ' + curatorToken + '"');
+  console.log('');
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}

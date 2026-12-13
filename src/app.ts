@@ -7,29 +7,29 @@ import { ChallengeCatalog } from './challenges/catalog.js';
 import { challengeRouters } from './challenges/routes.js';
 import { verifyDatabase } from './config/database.js';
 import type { IdentityConfig } from './config/identity.js';
-import type { RedisStore } from './config/redis.js';
 import { DockerEvaluator } from './evaluator/docker-evaluator.js';
 import { leaderboardRouters } from './leaderboard/routes.js';
-import { LeaderboardService } from './leaderboard/service.js';
+import { LeaderboardService, type LeaderboardScheduleConfig, type PublishResult } from './leaderboard/service.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 import { authentication, authorize } from './middleware/identity.js';
-import { rateLimit } from './middleware/rate-limit.js';
+import { createMongoRateLimiter, rateLimit, type RateLimitStore } from './middleware/rate-limit.js';
 import { progressionRouters } from './progression/routes.js';
 import { XPService } from './progression/service.js';
 import { retentionRouter } from './retention/routes.js';
 import { RetentionService } from './retention/service.js';
 import { healthRouter } from './routes/health.js';
 
-type MinimalRedis = Pick<RedisStore, 'verify' | 'consume'> & Partial<RedisStore>;
-
 interface AppOptions {
   frontendOrigin: string;
   nodeEnv: string;
-  redis: MinimalRedis;
   requestsPerMinute: number;
   identity?: IdentityConfig;
   mongoProbe?: () => Promise<unknown>;
   db?: mongoose.Connection;
+  rateLimiter?: RateLimitStore;
+  leaderboardSchedule?: LeaderboardScheduleConfig;
+  allowUnscheduledLeaderboardRebuild?: boolean;
+  onLeaderboardPublished?: (result: PublishResult) => void;
   realtime?: SessionRealtimePublisher;
 }
 
@@ -41,45 +41,6 @@ export interface AppModules {
   retentionService?: RetentionService;
 }
 
-function leaderboardRedisAdapter(redis: MinimalRedis): Pick<
-  RedisStore,
-  'isReady' | 'get' | 'set' | 'del' | 'expire' | 'zadd' | 'zincrby' | 'zrem' | 'zscore' | 'zrevrangeWithScores' | 'zcount' | 'zcard'
-> {
-  if (
-    typeof redis.isReady === 'function'
-    && typeof redis.get === 'function'
-    && typeof redis.set === 'function'
-    && typeof redis.del === 'function'
-    && typeof redis.expire === 'function'
-    && typeof redis.zadd === 'function'
-    && typeof redis.zincrby === 'function'
-    && typeof redis.zrem === 'function'
-    && typeof redis.zscore === 'function'
-    && typeof redis.zrevrangeWithScores === 'function'
-    && typeof redis.zcount === 'function'
-    && typeof redis.zcard === 'function'
-  ) {
-    return redis as RedisStore;
-  }
-  const unavailable = async (): Promise<never> => {
-    throw new Error('Redis leaderboard operations unavailable.');
-  };
-  return {
-    isReady: () => false,
-    get: unavailable,
-    set: unavailable,
-    del: unavailable,
-    expire: unavailable,
-    zadd: unavailable,
-    zincrby: unavailable,
-    zrem: unavailable,
-    zscore: unavailable,
-    zrevrangeWithScores: unavailable,
-    zcount: unavailable,
-    zcard: unavailable,
-  };
-}
-
 export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatalog | AppModules) {
   const modules: AppModules = catalogOrModules instanceof ChallengeCatalog
     ? { catalog: catalogOrModules }
@@ -88,19 +49,15 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
   const db = options.db ?? mongoose.connection;
   const catalog = modules.catalog ?? new ChallengeCatalog(db);
   const xpService = modules.xpService ?? new XPService(db);
-  const leaderboardService = modules.leaderboardService ?? new LeaderboardService(db, leaderboardRedisAdapter(options.redis));
+  const leaderboardService = modules.leaderboardService ?? new LeaderboardService(db, options.leaderboardSchedule);
   const debuggingService = modules.debuggingService ?? new DebuggingService(
     db,
     new DockerEvaluator(),
     xpService,
-    {
-      onWinSettled: async () => {
-        await leaderboardService.flushOutbox().catch(() => {});
-      },
-      realtime: options.realtime,
-    },
+    { realtime: options.realtime },
   );
   const retentionService = modules.retentionService ?? new RetentionService(db);
+  const rateLimiter = options.rateLimiter ?? createMongoRateLimiter(db);
 
   const app = express();
   app.set('env', options.nodeEnv);
@@ -110,25 +67,17 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key'],
   }));
-  app.use('/api/health', healthRouter(options.mongoProbe ?? verifyDatabase, options.redis.verify));
-  app.use('/api', rateLimit(options.redis, options.requestsPerMinute));
+  app.use('/api/health', healthRouter(options.mongoProbe ?? verifyDatabase));
+  app.use('/api', rateLimit(rateLimiter, options.requestsPerMinute));
 
   const authenticate = authentication(options.identity);
   const challenges = challengeRouters(catalog, authenticate);
-  const progression = progressionRouters(xpService, authenticate, {
-    onXPRecorded: async () => {
-      await leaderboardService.flushOutbox().catch(() => {});
-    },
-    onRosterUpdated: async userId => {
-      await leaderboardService.syncLearnerInActiveBoard(userId).catch(() => {});
-    },
+  const progression = progressionRouters(xpService, authenticate);
+  const leaderboards = leaderboardRouters(leaderboardService, authenticate, {
+    allowUnscheduledRebuild: options.nodeEnv === 'development' && options.allowUnscheduledLeaderboardRebuild === true,
+    onPublished: options.onLeaderboardPublished,
   });
-  const leaderboards = leaderboardRouters(leaderboardService, authenticate);
-  const retention = retentionRouter(retentionService, authenticate, {
-    onLearnerErased: async () => {
-      await leaderboardService.flushOutbox().catch(() => {});
-    },
-  });
+  const retention = retentionRouter(retentionService, authenticate);
 
   app.use('/api/v1/admin/arena', challenges.admin);
   app.use('/api/v1/admin/xp', progression.admin);

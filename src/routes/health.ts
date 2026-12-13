@@ -1,5 +1,6 @@
 import { Router } from 'express';
-export function healthRouter(mongo: () => Promise<unknown>, redis: () => Promise<unknown>) {
+
+export function healthRouter(mongo: () => Promise<unknown>) {
   const router = Router();
   router.get('/', (_req, res) => {
     res.json({ status: 'ok' });
@@ -7,7 +8,7 @@ export function healthRouter(mongo: () => Promise<unknown>, redis: () => Promise
   router.get('/ready', async (_req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
-      await Promise.all([mongo(), redis()]);
+      await mongo();
       res.json({ status: 'ready' });
     } catch {
       res.status(503).json({ status: 'unavailable' });

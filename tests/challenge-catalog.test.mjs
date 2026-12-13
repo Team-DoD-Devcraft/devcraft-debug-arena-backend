@@ -30,7 +30,7 @@ before(async () => {
   const jwk = { ...await exportJWK(key.publicKey), kid: 'test', alg: 'ES256' };
   globalThis.fetch = async url => { assert.equal(url, config.jwksUrl.href); return Response.json({ keys: [jwk] }); };
   const app = createApp({ frontendOrigin: 'https://client.test', nodeEnv: 'test', identity: config,
-    mongoProbe: async () => {}, redis: { consume: async () => ({ count: 1, retryAfter: 60 }), verify: async () => {} },
+    mongoProbe: async () => {}, rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
     requestsPerMinute: 100 }, catalog);
   server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');

@@ -4,19 +4,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { io as ioClient } from 'socket.io-client';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createApp } from '../src/app.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
 import { XPService } from '../src/progression/service.ts';
 import { RealtimeGateway } from '../src/realtime/gateway.ts';
-
-class BenchmarkRedisMock extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
 
 function parseFlag(args, name, fallback) {
   const idx = args.indexOf(name);
@@ -48,8 +42,6 @@ export async function runBenchmark(options = {}) {
   const readers = options.readers ?? 100;
   const awardsPerSec = options.awardsPerSec ?? 10;
   const durationSeconds = options.durationSeconds ?? 600;
-  const redisUrl = options.redisUrl ?? process.env.BENCHMARK_REDIS_URL ?? '';
-  const usingRealRedis = Boolean(redisUrl);
 
   const replica = await MongoMemoryReplSet.create({
     binary: {
@@ -59,13 +51,9 @@ export async function runBenchmark(options = {}) {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   const db = await mongoose.createConnection(replica.getUri('d14_benchmark')).asPromise();
-  const redis = usingRealRedis
-    ? createRedisStore(redisUrl)
-    : createRedisStore('redis://localhost:6399', BenchmarkRedisMock);
-  await redis.connect();
 
   const xpService = new XPService(db);
-  const leaderboardService = new LeaderboardService(db, redis);
+  const leaderboardService = new LeaderboardService(db);
   await Promise.all([xpService.initialize(), leaderboardService.initialize()]);
 
   // Seed eligible user population in batches.
@@ -128,7 +116,6 @@ export async function runBenchmark(options = {}) {
       frontendOrigin: 'http://localhost:5173',
       nodeEnv: 'test',
       identity: config,
-      redis,
       requestsPerMinute: 1_000_000,
       mongoProbe: async () => {},
       db,
@@ -164,7 +151,7 @@ export async function runBenchmark(options = {}) {
   });
   await new Promise(resolve => socket.emit('session:join', { sessionId: benchSessionId }, resolve));
 
-  const redisTop100Latencies = [];
+  const snapshotTop100Latencies = [];
   const apiLatencies = [];
   const socketLatencies = [];
   let totalRequests = 0;
@@ -197,7 +184,7 @@ export async function runBenchmark(options = {}) {
       const r0 = performance.now();
       try {
         await leaderboardService.getLeaderboard('global', 'bench-user-00001', 100);
-        redisTop100Latencies.push(performance.now() - r0);
+        snapshotTop100Latencies.push(performance.now() - r0);
       } catch {
         // counted via errors if any
       }
@@ -245,7 +232,6 @@ export async function runBenchmark(options = {}) {
     globalThis.fetch = origFetch;
     await gateway.close();
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-    await redis.disconnect();
     await db.close();
     await replica.stop();
   }
@@ -253,26 +239,21 @@ export async function runBenchmark(options = {}) {
   const availabilityPct = totalRequests > 0
     ? Number((((totalRequests - failedRequests) / totalRequests) * 100).toFixed(3))
     : 100;
-  const redisStats = stats(redisTop100Latencies);
+  const snapshotStats = stats(snapshotTop100Latencies);
   const apiStats = stats(apiLatencies);
   const socketStats = stats(socketLatencies);
 
   return {
-    config: { users, readers, awardsPerSec, durationSeconds, backingRedis: usingRealRedis ? 'redis' : 'ioredis-mock' },
+    config: { users, readers, awardsPerSec, durationSeconds, backingStore: 'mongodb-memory-replset' },
     targets: { top100MaxMs: 50, socketMaxMs: 100, availabilityMinPct: 99.5 },
     results: {
       totalRequests,
       failedRequests,
       availabilityPct,
-      redisTop100: redisStats,
+      snapshotTop100: snapshotStats,
       apiLeaderboard: apiStats,
       socketBroadcast: socketStats,
-      passedAllTargets:
-        usingRealRedis &&
-        durationSeconds >= 600 &&
-        redisStats.maxMs <= 50 &&
-        socketStats.maxMs <= 100 &&
-        availabilityPct >= 99.5,
+      passedAllTargets: false, // Requires live MongoDB Atlas cluster + 10k users + 600s run.
     },
   };
 }

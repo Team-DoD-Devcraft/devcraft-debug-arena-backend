@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Connection } from 'mongoose';
 import { arenaModels } from '../arena/models.js';
 import { ChallengeError } from '../challenges/validation.js';
+import { DAILY_LEADERBOARD_LOCK, leaderboardModels } from '../leaderboard/models.js';
 import { progressionModels } from '../progression/models.js';
 
 export const DIAGNOSTICS_RETENTION_DAYS = 14;
@@ -17,10 +18,12 @@ function userIdDigest(userId: string): string {
 export class RetentionService {
   private readonly arena;
   private readonly progression;
+  private readonly leaderboards;
 
   constructor(private readonly db: Connection) {
     this.arena = arenaModels(db);
     this.progression = progressionModels(db);
+    this.leaderboards = leaderboardModels(db);
   }
 
   async runRetentionPass(now = new Date()) {
@@ -62,29 +65,32 @@ export class RetentionService {
       compactedAt: null,
     }).lean();
 
-    const byUser = new Map<string, { total: number; eventIds: unknown[] }>();
+    const byUser = new Map<string, unknown[]>();
     for (const ev of oldEvents) {
       if (appealedUserIds.has(ev.userId)) continue;
-      const bucket = byUser.get(ev.userId) ?? { total: 0, eventIds: [] };
-      bucket.total += ev.amount;
-      bucket.eventIds.push(ev._id);
+      const bucket = byUser.get(ev.userId) ?? [];
+      bucket.push(ev._id);
       byUser.set(ev.userId, bucket);
     }
 
     let compactedEvents = 0;
-    for (const [userId, group] of byUser.entries()) {
-      await this.db.transaction(async session => {
+    for (const [userId, eventIds] of byUser.entries()) {
+      compactedEvents += await this.db.transaction(async session => {
+        const pending = await this.progression.XPEvent.find({
+          _id: { $in: eventIds }, compactedAt: null,
+        }).select({ amount: 1 }).session(session).lean();
+        if (!pending.length) return 0;
         await this.progression.LearnerProfile.updateOne(
           { userId },
-          { $inc: { openingBalanceXP: group.total } },
+          { $inc: { openingBalanceXP: pending.reduce((total, event) => total + event.amount, 0) } },
           { session },
         );
         const res = await this.progression.XPEvent.updateMany(
-          { _id: { $in: group.eventIds }, compactedAt: null },
+          { _id: { $in: pending.map(event => event._id) } },
           { $set: { compactedAt: now } },
           { session },
         );
-        compactedEvents += res.modifiedCount;
+        return res.modifiedCount;
       });
     }
 
@@ -105,6 +111,18 @@ export class RetentionService {
     const anonymizedId = `erased:${hash.slice(0, 24)}`;
 
     await this.db.transaction(async session => {
+      // A concurrent daily publication must retry its roster read after this erasure.
+      await this.leaderboards.SchedulerLock.updateOne(
+        { lockKey: DAILY_LEADERBOARD_LOCK }, { $inc: { privacyRevision: 1 } }, { session },
+      );
+      await this.leaderboards.LeaderboardSnapshotEntry.updateMany(
+        { userId }, { $set: { userId: anonymizedId, displayName: 'Erased learner' } }, { session },
+      );
+      await this.leaderboards.WeeklySnapshot.updateMany(
+        { 'entries.userId': userId },
+        { $pull: { entries: { userId } } },
+        { session },
+      );
       await this.progression.ErasureTombstone.updateOne(
         { userIdHash: hash },
         { $set: { erasedAt: now, reason } },

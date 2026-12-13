@@ -5,7 +5,6 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { Server as SocketIOServer } from 'socket.io';
 import { io as ioClient } from 'socket.io-client';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
@@ -15,7 +14,6 @@ import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { evaluatorMode, optionalServiceUrl } from '../src/config/env.ts';
 import { productionChallengeDrafts } from '../scripts/production-challenges.mjs';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore, redisUrl } from '../src/config/redis.ts';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
 import { LeaderboardService } from '../src/leaderboard/service.ts';
 import { XPService } from '../src/progression/service.ts';
@@ -29,11 +27,7 @@ import {
 } from '../../devcraft/src/modules/arena-simulator/services/arenaApi.ts';
 import { connectArenaSessionSocket } from '../../devcraft/src/modules/arena-simulator/services/arenaSocket.ts';
 
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
-
-let replica, db, redis, catalog, xpService, leaderboardService, debuggingService, gateway, server, origin, key;
+let replica, db, catalog, xpService, leaderboardService, debuggingService, gateway, server, origin, key;
 const httpFetch = globalThis.fetch;
 const curator = 'fixture-curator';
 const config = identityConfig({
@@ -69,8 +63,6 @@ before(async () => {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   db = await mongoose.createConnection(replica.getUri('fe_contract_test')).asPromise();
-  redis = createRedisStore('redis://localhost:6396', TestRedis);
-  await redis.connect();
 
   catalog = new ChallengeCatalog(db, async expected => ({
     ...expected,
@@ -79,7 +71,7 @@ before(async () => {
     referencePassedAll: true,
   }));
   xpService = new XPService(db);
-  leaderboardService = new LeaderboardService(db, redis);
+  leaderboardService = new LeaderboardService(db);
 
   let proxyTarget;
   const proxy = {
@@ -88,7 +80,6 @@ before(async () => {
     },
   };
   debuggingService = new DebuggingService(db, new IsolatedProcessEvaluator({ timeoutMs: 3000 }), xpService, {
-    onWinSettled: async () => { await leaderboardService.flushOutbox(); },
     realtime: proxy,
   });
 
@@ -137,7 +128,7 @@ before(async () => {
       frontendOrigin: 'http://localhost:5173',
       nodeEnv: 'test',
       identity: config,
-      redis,
+      rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
       requestsPerMinute: 500,
       mongoProbe: async () => {},
       db,
@@ -158,7 +149,6 @@ after(async () => {
   globalThis.fetch = httpFetch;
   await gateway?.close();
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  await redis?.disconnect();
   try { await db?.close(); } finally { await replica?.stop(); }
 });
 
@@ -217,7 +207,7 @@ test('frontend arenaApi + arenaSocket complete full catalog, session recovery, s
   assert.equal(failed.attempt.evaluationStatus, 'failed_assertion');
   assert.equal(failed.session.livesRemaining, 2);
 
-  // Winning submission earns XP bounty, unlocks badge, updates progress + leaderboards, and emits Socket.IO events.
+  // Winning submission earns XP bounty, unlocks badge, updates progress, and emits Socket.IO events.
   const won = await client.submitAttempt(
     started.id,
     [{ path: 'Counter.jsx', content: 'export const next = n => n + 2;' }],
@@ -230,6 +220,17 @@ test('frontend arenaApi + arenaSocket complete full catalog, session recovery, s
   assert.ok(socketEvents.some(e => e.type === 'attempt.evaluated'));
   assert.ok(socketEvents.some(e => e.type === 'xp.awarded'));
   socketConn.disconnect();
+
+  const [liveProgress, liveBadges, pending] = await Promise.all([
+    client.getMyProgress(), client.getMyBadges(), client.getLeaderboard('global', 10),
+  ]);
+  assert.equal(liveProgress.totalXp, won.xpAward.amount);
+  assert.equal(liveBadges.badges[0].earned, true);
+  assert.equal(pending.lastUpdatedAt, null);
+  assert.equal(pending.you, null);
+
+  // Publish explicitly before verifying the snapshot rank.
+  await leaderboardService.publishDailySnapshots(new Date(), { force: true });
 
   const [progress, history, badges, globalBoard, weeklyBoard] = await Promise.all([
     client.getMyProgress(),
@@ -252,9 +253,7 @@ test('frontend arenaApi + arenaSocket complete full catalog, session recovery, s
   assert.equal(surrendered.xpAwarded, 0);
 });
 
-test('Task C production config enforces TLS Redis URLs and HTTPS integration endpoints', () => {
-  assert.equal(redisUrl({ NODE_ENV: 'production', REDIS_URL: 'rediss://cache.example.test:6380' }), 'rediss://cache.example.test:6380');
-  assert.throws(() => redisUrl({ NODE_ENV: 'production', REDIS_URL: 'redis://cache.example.test:6379' }));
+test('Task C production config enforces HTTPS integration endpoints without Redis', () => {
   assert.throws(() =>
     optionalServiceUrl({ NODE_ENV: 'production', CENTRAL_ROSTER_URL: 'http://roster.internal/sync' }, 'CENTRAL_ROSTER_URL'),
   );
@@ -379,9 +378,8 @@ test('frontend connectArenaSessionSocket deduplicates repeated eventIds and invo
   }
 });
 
-test('staging environment enforces Docker, TLS Redis, HTTPS services, central identity, and production challenge drafts validate', () => {
+test('staging environment enforces Docker, HTTPS services, central identity, and production challenge drafts validate', () => {
   assert.throws(() => evaluatorMode({ NODE_ENV: 'staging', EVALUATOR_MODE: 'isolated-process-dev' }));
-  assert.throws(() => redisUrl({ NODE_ENV: 'staging', REDIS_URL: 'redis://cache.staging.internal:6379' }));
   assert.throws(() => identityConfig({ NODE_ENV: 'staging' }));
   assert.throws(() =>
     optionalServiceUrl({ NODE_ENV: 'staging', CENTRAL_ROSTER_URL: 'http://127.0.0.1:4000' }, 'CENTRAL_ROSTER_URL'),

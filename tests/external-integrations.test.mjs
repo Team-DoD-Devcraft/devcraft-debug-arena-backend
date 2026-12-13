@@ -4,13 +4,11 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server-core';
-import RedisMock from 'ioredis-mock';
 import { SignJWT, exportJWK, generateKeyPair } from 'jose';
 import { createApp } from '../src/app.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { binding } from '../src/challenges/certification.ts';
 import { identityConfig } from '../src/config/identity.ts';
-import { createRedisStore } from '../src/config/redis.ts';
 import { createHttpCertificationProvider } from '../src/evaluator/certification-provider.ts';
 import { CentralRosterAdapter } from '../src/integrations/central-roster.ts';
 import { MentorshipRewardAdapter } from '../src/integrations/mentorship-rewards.ts';
@@ -18,11 +16,7 @@ import { LeaderboardService } from '../src/leaderboard/service.ts';
 import { XPService } from '../src/progression/service.ts';
 import { content, hidden } from './challenge-fixtures.mjs';
 
-class TestRedis extends RedisMock {
-  get status() { return this.connected ? 'ready' : 'end'; }
-}
-
-let replica, db, redis, xpService, leaderboardService, catalog, server, origin, key;
+let replica, db, xpService, leaderboardService, catalog, server, origin, key;
 const httpFetch = globalThis.fetch;
 const config = identityConfig({
   AUTH_ISSUER: 'ext-issuer',
@@ -68,12 +62,10 @@ before(async () => {
     replSet: { count: 1, ip: '127.0.0.1', storageEngine: 'wiredTiger' },
   });
   db = await mongoose.createConnection(replica.getUri('ext_integrations_test')).asPromise();
-  redis = createRedisStore('redis://localhost:6395', TestRedis);
-  await redis.connect();
 
   catalog = new ChallengeCatalog(db);
   xpService = new XPService(db);
-  leaderboardService = new LeaderboardService(db, redis);
+  leaderboardService = new LeaderboardService(db);
   await Promise.all([catalog.initialize(), xpService.initialize(), leaderboardService.initialize()]);
 
   key = await generateKeyPair('ES256');
@@ -90,7 +82,7 @@ before(async () => {
       frontendOrigin: 'https://client.test',
       nodeEnv: 'test',
       identity: config,
-      redis,
+      rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
       requestsPerMinute: 500,
       mongoProbe: async () => {},
       db,
@@ -105,11 +97,10 @@ before(async () => {
 after(async () => {
   globalThis.fetch = httpFetch;
   if (server) await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
-  await redis?.disconnect();
   try { await db?.close(); } finally { await replica?.stop(); }
 });
 
-test('Central USER roster batch and pull adapters sync eligible learners to Mongo and Redis', async () => {
+test('Central USER roster batch and pull adapters sync eligible learners to Mongo', async () => {
   const batch = await api('POST', '/api/v1/internal/roster/batch', 'svc-roster', 'producer', 'internal roster:write', {
     users: [
       { userId: 'roster-u1', username: 'amaya', displayName: 'Amaya Fernando', eligible: true },
@@ -119,7 +110,7 @@ test('Central USER roster batch and pull adapters sync eligible learners to Mong
   assert.equal(batch.status, 200);
   assert.equal(batch.body.synced, 2);
 
-  const adapter = new CentralRosterAdapter(xpService, id => leaderboardService.syncLearnerInActiveBoard(id));
+  const adapter = new CentralRosterAdapter(xpService);
   const pulled = await adapter.pullAndSync(
     new URL('https://central-users.test/roster'),
     'svc-jwt',
@@ -215,17 +206,26 @@ test('Mentorship weekly rewards endpoint and webhook adapter deliver finalized t
   assert.ok(rewards.body.entitlements.every(e => e.suggestedDiscountPercent === 20 || e.suggestedDiscountPercent === 10));
 
   const adapter = new MentorshipRewardAdapter(leaderboardService);
-  let capturedHeaders;
-  const delivered = await adapter.publishToMentorship(
-    new URL('https://mentorship.test/webhooks/weekly-rewards'),
-    '2026-11-30',
-    'mentor-token',
-    async (_url, init) => {
-      capturedHeaders = init.headers;
-      return Response.json({ ok: true });
-    },
-  );
-  assert.equal(delivered.delivered, true);
-  assert.equal(capturedHeaders.Authorization, 'Bearer mentor-token');
-  assert.equal(capturedHeaders['Idempotency-Key'], `2026-11-30:v${fin.body.version}`);
+  const idempotencyKeys = new Set();
+  const created = [];
+  const deliveries = [];
+  const consumer = async (_url, init) => {
+    const key = init.headers['Idempotency-Key'];
+    deliveries.push(key);
+    assert.equal(init.headers.Authorization, 'Bearer mentor-token');
+    if (!idempotencyKeys.has(key)) {
+      idempotencyKeys.add(key);
+      created.push(...JSON.parse(init.body).entitlements);
+    }
+    return Response.json({ ok: true });
+  };
+  const endpoint = new URL('https://mentorship.test/webhooks/weekly-rewards');
+  const first = await adapter.publishToMentorship(endpoint, '2026-11-30', 'mentor-token', consumer);
+  await leaderboardService.publishDailySnapshots(new Date(), { force: true });
+  const retry = await adapter.publishToMentorship(endpoint, '2026-11-30', 'mentor-token', consumer);
+  assert.ok(first.delivered && retry.delivered);
+  assert.equal(first.snapshotId, retry.snapshotId);
+  const idempotencyKey = ['2026-11-30:v', fin.body.version].join('');
+  assert.deepEqual(deliveries, [idempotencyKey, idempotencyKey]);
+  assert.equal(created.length, rewards.body.entitlements.length);
 });

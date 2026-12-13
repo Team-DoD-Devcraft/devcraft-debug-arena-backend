@@ -1,4 +1,6 @@
 import dotenv from 'dotenv';
+import { isValidTimeZone } from '../leaderboard/periods.js';
+import type { LeaderboardScheduleConfig } from '../leaderboard/service.js';
 
 type NodeEnvironment = 'development' | 'test' | 'staging' | 'production';
 
@@ -65,6 +67,24 @@ export function evaluatorImage(env: NodeJS.ProcessEnv): string {
     throw new Error('EVALUATOR_IMAGE must be a valid Docker image reference.');
   }
   return raw;
+}
+
+export function leaderboardScheduleConfig(env: NodeJS.ProcessEnv): LeaderboardScheduleConfig {
+  const timeZone = (env.LEADERBOARD_TIMEZONE ?? 'Asia/Colombo').trim();
+  if (!timeZone || !isValidTimeZone(timeZone)) {
+    throw new Error('LEADERBOARD_TIMEZONE must be a valid IANA timezone (default: Asia/Colombo).');
+  }
+  const hourRaw = (env.LEADERBOARD_PUBLISH_HOUR ?? '0').trim();
+  const minuteRaw = (env.LEADERBOARD_PUBLISH_MINUTE ?? '0').trim();
+  const hour = Number(hourRaw);
+  const minute = Number(minuteRaw);
+  if (!/^\d+$/.test(hourRaw) || !Number.isInteger(hour) || hour < 0 || hour > 23) {
+    throw new Error('LEADERBOARD_PUBLISH_HOUR must be an integer between 0 and 23.');
+  }
+  if (!/^\d+$/.test(minuteRaw) || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    throw new Error('LEADERBOARD_PUBLISH_MINUTE must be an integer between 0 and 59.');
+  }
+  return { timeZone, hour, minute };
 }
 
 export function loadConfig(): Config {

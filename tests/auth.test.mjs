@@ -31,7 +31,7 @@ function token(overrides = {}, signer = first) {
 
 async function fixture(t) {
   const app = createApp({ frontendOrigin: 'https://client.test', nodeEnv: 'test',
-    identity: config, redis: { consume: async () => ({ count: 1, retryAfter: 60 }), verify: async () => {} },
+    identity: config, rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
     requestsPerMinute: 20, mongoProbe: async () => {} });
   const { base } = await listen(t, app);
   const request = globalThis.fetch;
