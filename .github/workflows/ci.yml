@@ -41,6 +41,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Install sibling frontend dependencies for contract tests
+        working-directory: devcraft
+        run: npm ci
+
       - name: Run TypeScript typecheck
         run: npm run typecheck
 
