@@ -30,6 +30,7 @@ export function createHttpCertificationProvider(
   fetchImpl: typeof fetch = fetch,
 ): CertificationProvider {
   return async (expected: Readonly<CertificationBinding>): Promise<CertificationEvidence | null> => {
+    if (!isDigest(expected.runtimeDigest)) return null;
     const response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: {
@@ -57,6 +58,7 @@ export async function certifyDraftWithEvaluator(
   suite: Suite,
   referenceFiles: StarterFile[],
 ): Promise<CertificationEvidence | null> {
+  if (!isDigest(content.runtimeDigest) || expected.runtimeDigest !== content.runtimeDigest) return null;
   const starterEditable = content.starterFiles.filter(file => content.editablePaths.includes(file.path));
   const starterRun = await evaluator.evaluate({
     sessionId: 'certify-starter',

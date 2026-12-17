@@ -11,6 +11,7 @@
     "dev": "tsx watch src/server.ts",
     "test": "node --import tsx --test tests/*.test.mjs",
     "import:challenge-drafts": "node --import tsx scripts/import-challenge-drafts.mjs",
+    "seed:local-drafts": "node --import tsx scripts/seed-local-drafts.mjs",
     "import:production-challenges": "node --import tsx scripts/production-challenges.mjs",
     "benchmark:d14": "node --import tsx scripts/benchmark-d14.mjs",
     "demo:local": "node --import tsx scripts/local-demo-harness.mjs",

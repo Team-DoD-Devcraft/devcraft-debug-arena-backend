@@ -78,13 +78,21 @@ function repositoryPath(value: unknown): string {
   return name;
 }
 
+type DraftContent = Omit<Content, 'runtimeDigest'> & { runtimeDigest?: string };
+
 export function parseContent(raw: unknown): Content {
+  const content = parseDraftContent(raw);
+  if (!isDigest(content.runtimeDigest)) invalid('runtimeDigest');
+  return { ...content, runtimeDigest: content.runtimeDigest };
+}
+
+export function parseDraftContent(raw: unknown): DraftContent {
   const data = record(raw, contentKeys);
   const difficulty = data.difficulty;
   if (typeof difficulty !== 'string' || !Object.hasOwn(durations, difficulty)) invalid('difficulty');
   const tier = difficulty as Difficulty;
   if (data.timeLimitSeconds !== durations[tier]) invalid('difficulty/time combination');
-  if (!isDigest(data.runtimeDigest)) invalid('runtimeDigest');
+  if (data.runtimeDigest !== undefined && !isDigest(data.runtimeDigest)) invalid('runtimeDigest');
   const files = array(data.starterFiles, 'starterFiles', 64, 1).map(item => {
     const file = record(item, ['path', 'content']);
     return { path: repositoryPath(file.path), content: string(file.content, 'file content', 65536, true) };
@@ -114,7 +122,7 @@ export function parseContent(raw: unknown): Content {
     prompt: string(data.prompt, 'prompt', 8192), expectedBehavior: lines(data.expectedBehavior, 'expectedBehavior', 1),
     starterFiles: files, editablePaths, terminalLogs: lines(data.terminalLogs, 'terminalLogs'),
     browserLogs: lines(data.browserLogs, 'browserLogs'), baseXP: integer(data.baseXP, 'baseXP'),
-    timeLimitSeconds: durations[tier], runtimeDigest: data.runtimeDigest,
+    timeLimitSeconds: durations[tier], ...(data.runtimeDigest === undefined ? {} : { runtimeDigest: data.runtimeDigest }),
     ...(data.guidance === undefined ? {} : { guidance: guidance(data.guidance) }),
   };
 }

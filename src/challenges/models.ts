@@ -1,5 +1,5 @@
 import { Schema, type Connection, type InferSchemaType, type Model } from 'mongoose';
-import { ChallengeError, durations, isDigest, parseContent, parseSuite, slugValue } from './validation.js';
+import { ChallengeError, durations, isDigest, parseContent, parseDraftContent, parseSuite, slugValue } from './validation.js';
 import { suiteDigest } from './certification.js';
 
 const text = { type: String, required: true } as const;
@@ -21,7 +21,7 @@ const contentSchema = new Schema({
   title: text, technology: text, difficulty: { ...text, enum: Object.keys(durations) }, description: text, prompt: text,
   expectedBehavior: strings, starterFiles: { type: [fileSchema], required: true, default: undefined },
   editablePaths: strings, terminalLogs: strings, browserLogs: strings, baseXP: number,
-  timeLimitSeconds: number, runtimeDigest: sha,
+  timeLimitSeconds: number, runtimeDigest: { type: String, validate: isDigest },
   guidance: { type: new Schema({ shortProblem: text, bugLine: text, practise: strings, hint: text,
     checkMessage: text, insight: text, tip: text }, nested), default: undefined },
 }, nested);
@@ -39,7 +39,9 @@ const revisionSchema = new Schema({
 }, { collection: 'debug_challenge_revisions', timestamps: true, strict: 'throw', optimisticConcurrency: true });
 revisionSchema.index({ challenge: 1, revisionNumber: 1 }, { unique: true });
 revisionSchema.pre('validate', function () {
-  parseContent(this.toObject().content);
+  const localDraft = this.isNew && this.$locals.localMaintainerDraft === true && !this.certification && !this.publishedAt;
+  const validateContent = localDraft ? parseDraftContent : parseContent;
+  validateContent(this.toObject().content);
   if (this.publishedAt && !this.certification) this.invalidate('certification', 'Evidence required');
 });
 

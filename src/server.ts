@@ -29,6 +29,11 @@ import { RetentionService } from './retention/service.js';
 
 async function start(): Promise<void> {
   const config = loadConfig();
+  const previewEnabled = config.nodeEnv === 'development' && process.env.ENABLE_LOCAL_DRAFT_PREVIEW === 'true';
+  const localDraftPreviewToken = previewEnabled ? process.env.ARENA_DRAFT_PREVIEW_TOKEN : undefined;
+  if (previewEnabled && !/^[0-9a-f]{64}$/.test(localDraftPreviewToken ?? '')) {
+    throw new Error('Local draft preview requires a random 32-byte hex token.');
+  }
   const identity = identityConfig(process.env);
   const limit = requestsPerMinute(process.env.RATE_LIMIT_PER_MINUTE);
   const timeoutMs = evaluatorTimeoutMs(process.env.EVALUATOR_TIMEOUT_MS);
@@ -72,6 +77,7 @@ async function start(): Promise<void> {
   const app = createApp(
     {
       ...config,
+      localDraftPreviewToken,
       identity,
       requestsPerMinute: limit,
       db: mongoose.connection,
@@ -111,7 +117,8 @@ async function start(): Promise<void> {
       onLeaderboardPublished,
     });
     scheduler.start();
-    server.listen(config.port);
+    if (previewEnabled) server.listen(config.port, '127.0.0.1');
+    else server.listen(config.port);
     try {
       await once(server, 'listening');
     } catch {

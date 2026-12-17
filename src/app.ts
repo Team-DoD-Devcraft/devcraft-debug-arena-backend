@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import mongoose from 'mongoose';
@@ -23,6 +24,7 @@ interface AppOptions {
   frontendOrigin: string;
   nodeEnv: string;
   requestsPerMinute: number;
+  localDraftPreviewToken?: string;
   identity?: IdentityConfig;
   mongoProbe?: () => Promise<unknown>;
   db?: mongoose.Connection;
@@ -69,6 +71,25 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
   }));
   app.use('/api/health', healthRouter(options.mongoProbe ?? verifyDatabase));
   app.use('/api', rateLimit(rateLimiter, options.requestsPerMinute));
+
+  const previewToken = options.localDraftPreviewToken;
+  if (options.nodeEnv === 'development' && previewToken && /^[0-9a-f]{64}$/.test(previewToken)
+      && ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(options.frontendOrigin).hostname)) {
+    app.get('/api/v1/local/arena/drafts', (req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      const peer = req.socket.remoteAddress;
+      if (!peer || !['127.0.0.1', '::ffff:127.0.0.1', '::1'].includes(peer)
+          || (req.headers.origin && req.headers.origin !== options.frontendOrigin)) {
+        res.sendStatus(403); return;
+      }
+      const supplied = Buffer.from(req.headers.authorization ?? '');
+      const expected = Buffer.from('Bearer ' + previewToken);
+      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+        res.status(401).json({ error: 'Local preview authorization required.' }); return;
+      }
+      catalog.localDraftPreview().then(result => res.json(result)).catch(next);
+    });
+  }
 
   const authenticate = authentication(options.identity);
   const challenges = challengeRouters(catalog, authenticate);

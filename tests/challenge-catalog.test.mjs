@@ -1,5 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
@@ -9,6 +10,8 @@ import { createApp } from '../src/app.ts';
 import { ChallengeCatalog } from '../src/challenges/catalog.ts';
 import { challengeModels } from '../src/challenges/models.ts';
 import { identityConfig } from '../src/config/identity.ts';
+import { seedLocalDrafts } from '../scripts/seed-local-drafts.mjs';
+import { certifyDraftWithEvaluator } from '../src/evaluator/certification-provider.ts';
 import { content, repository, hidden } from './challenge-fixtures.mjs';
 
 let replica, db, catalog, models, server, origin, key;
@@ -179,4 +182,87 @@ test('catalog filters, deterministic cursor ties, bounds, and lean card projecti
   assert.equal((await catalog.list({ tech: 'other' })).items.length, 0);
   for (const query of [{ limit: '101' }, { cursor: 'bad' }, { cursor: page.nextCursor, tech: 'React' },
     { difficulty: 'unknown' }, { sort: 'arbitrary' }]) await assert.rejects(catalog.list(query), { status: 400 });
+});
+
+test('local seeding inserts only unpublished drafts and repeat apply preserves each record', async () => {
+  const target = db.useDb('devcraft_debug_arena');
+  await assert.rejects(seedLocalDrafts(db, true), /Unexpected database/);
+  const preview = await seedLocalDrafts(target, false);
+  assert.equal(preview.rows.length, 9);
+  assert.ok(preview.rows.every(row => row.action === 'would insert'));
+  const seeded = await seedLocalDrafts(target, true);
+  assert.equal(seeded.rows.length, 9);
+  const seededModels = challengeModels(target);
+  const localCatalog = new ChallengeCatalog(target, () => assert.fail('unexpected certification lookup'));
+  const ids = [];
+  for (const row of seeded.rows) {
+    assert.equal(row.action, 'inserted');
+    assert.equal(row.sealed, false);
+    assert.equal(row.currentPublishedRevision, null);
+    assert.equal(row.publishedAt, null);
+    assert.equal(row.certified, false);
+    const revision = await seededModels.Revision.findById(row.revisionId).lean();
+    assert.equal(Object.hasOwn(revision.content, 'runtimeDigest'), false);
+    await assert.rejects(localCatalog.detail(row.slug), { status: 404 });
+    await assert.rejects(localCatalog.publish(String(row.revisionId), { draftVersion: 1, catalogVersion: 0 }, curator),
+      /Invalid runtimeDigest/);
+    assert.equal(await certifyDraftWithEvaluator({ evaluate: () => assert.fail('unexpected evaluation') },
+      {}, revision.content, hidden, []), null);
+    ids.push(String(row.revisionId));
+  }
+  assert.deepEqual((await localCatalog.list({})).items, []);
+  const snapshot = async () => Promise.all(Object.values(seededModels).map(model =>
+    model.find().sort('_id').select('_id updatedAt').lean()));
+  const before = await snapshot();
+  const repeat = await seedLocalDrafts(target, true);
+  assert.ok(repeat.rows.every(row => row.action === 'existing'));
+  assert.deepEqual(repeat.rows.map(row => String(row.revisionId)), ids);
+  assert.deepEqual(await snapshot(), before);
+  const draft = await localCatalog.getRevision(ids[0]);
+  assert.equal((await request('POST', admin + '/challenges', 'curator', { slug: 'unpinned', content: draft.content })).status, 422);
+  await assert.rejects(localCatalog.edit(ids[0], { draftVersion: 1, content: { runtimeDigest: 'invalid' } }, curator),
+    /Invalid runtimeDigest/);
+  await localCatalog.edit(ids[0], { draftVersion: 1, content: { runtimeDigest: content().runtimeDigest } }, curator);
+  const pinned = await localCatalog.getRevision(ids[0]);
+  assert.equal(pinned.draftVersion, 2);
+  assert.equal(pinned.publishedAt, null);
+  assert.equal(pinned.content.runtimeDigest, content().runtimeDigest);
+});
+
+test('draft preview is a scoped, read-only development capability', async () => {
+  const target = db.useDb('devcraft_debug_arena');
+  const local = new ChallengeCatalog(target);
+  await seedLocalDrafts(target, true);
+  const secret = randomBytes(32).toString('hex');
+  for (const [mode, token] of [['staging', secret], ['production', secret], ['development', undefined], ['development', secret]]) {
+    const app = createApp({ nodeEnv: mode, frontendOrigin: 'http://127.0.0.1:5173',
+      db: target, identity: config, requestsPerMinute: 100, rateLimiter: { consume: async () => ({ count: 1, retryAfter: 60 }) },
+      localDraftPreviewToken: token }, local);
+    const listener = app.listen(0, '127.0.0.1');
+    try {
+      await once(listener, 'listening');
+      const endpoint = 'http://127.0.0.1:' + listener.address().port + '/api/v1/local/arena/drafts';
+      const headers = { Authorization: 'Bearer ' + secret };
+      if (mode !== 'development' || !token) {
+        assert.equal((await httpFetch(endpoint, { headers })).status, 404);
+        continue;
+      }
+      assert.equal((await httpFetch(endpoint)).status, 401);
+      assert.equal((await httpFetch(endpoint, { headers: { ...headers, Origin: 'http://other.invalid' } })).status, 403);
+      assert.equal((await httpFetch(endpoint, { method: 'POST', headers })).status, 404);
+      const result = await httpFetch(endpoint, { headers });
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('cache-control'), 'no-store');
+      const { items } = await result.json();
+      assert.equal(items.length, 9);
+      for (const row of items) {
+        assert.equal(row.status, 'draft');
+        assert.deepEqual(Object.keys(row).sort(), ['slug', 'displayOrder', 'revisionId', 'revisionNumber', 'title',
+          'technology', 'difficulty', 'description', 'timeLimitSeconds', 'baseXP', 'prompt', 'expectedBehavior', 'status'].sort());
+      }
+      assert.equal((await httpFetch(endpoint.replace('/local/arena/drafts', '/arena/challenges'), { headers })).status, 401);
+    } finally {
+      await new Promise(resolve => { listener.close(resolve); listener.closeAllConnections(); });
+    }
+  }
 });

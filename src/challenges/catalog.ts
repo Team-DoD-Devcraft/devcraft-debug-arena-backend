@@ -1,7 +1,7 @@
 import { type ClientSession, type Connection, type PipelineStage } from 'mongoose';
 import { binding, suiteDigest, type CertificationProvider } from './certification.js';
 import { challengeModels } from './models.js';
-import { ChallengeError, contentKeys, durations, integer, parseContent, parseSuite, record, slugValue } from './validation.js';
+import { ChallengeError, contentKeys, durations, integer, parseContent, parseDraftContent, parseSuite, record, slugValue } from './validation.js';
 
 function missing(): never { throw new ChallengeError(404, 'Challenge resource unavailable'); }
 function conflict(): never { throw new ChallengeError(409, 'Revision or catalog version conflict'); }
@@ -56,16 +56,30 @@ export class ChallengeCatalog {
       content: revision.toObject().content, curator: revision.curator };
   }
 
-  async create(raw: unknown, curator: string) {
+  async create(raw: unknown, curator: string, privateSuite?: unknown) {
+    return this.insert(raw, curator, privateSuite, false);
+  }
+
+  async createLocalDraft(raw: unknown, privateSuite: unknown) {
+    return this.insert(raw, 'local-maintainer-seed', privateSuite, true);
+  }
+
+  private async insert(raw: unknown, curator: string, privateSuite: unknown, localDraft: boolean) {
     const body = record(raw, ['slug', 'displayOrder', 'content']);
     const slug = slugValue(body.slug);
     const displayOrder = integer(body.displayOrder === undefined ? 0 : body.displayOrder, 'displayOrder');
-    const content = parseContent(body.content);
+    const content = localDraft ? parseDraftContent(body.content) : parseContent(body.content);
+    const suite = privateSuite === undefined ? undefined : parseSuite(privateSuite);
     return this.db.transaction(async session => {
       const challenge = new this.models.Challenge({ slug, displayOrder, catalogCurator: curator });
       await challenge.save({ session });
       const revision = new this.models.Revision({ challenge: challenge._id, revisionNumber: 1, content, curator });
+      revision.$locals.localMaintainerDraft = localDraft;
       await revision.save({ session });
+      if (suite) {
+        await new this.models.TestSuite({ revision: revision._id, ...suite, suiteDigest: suiteDigest(suite), curator })
+          .save({ session });
+      }
       return { slug, id: revision.id, revisionNumber: 1, draftVersion: 1, catalogVersion: 0 };
     });
   }
@@ -185,7 +199,7 @@ export class ChallengeCatalog {
       { $sort: { displayOrder: 1, slug: 1 } },
       { $lookup: { from: this.models.Revision.collection.name, localField: 'currentPublishedRevision',
         foreignField: '_id', as: 'rev' } }, { $unwind: '$rev' },
-      { $match: { 'rev.publishedAt': { $type: 'date' }, $expr: { $eq: ['$rev.challenge', '$_id'] } } },
+      { $match: { 'rev.publishedAt': { $type: 'date' }, 'rev.content.runtimeDigest': { $regex: /^sha256:[0-9a-f]{64}$/ }, $expr: { $eq: ['$rev.challenge', '$_id'] } } },
       { $project: projection },
     ];
   }
@@ -193,6 +207,24 @@ export class ChallengeCatalog {
   async detail(slug: string) {
     const [result] = await this.models.Challenge.aggregate(this.published({ slug: slugValue(slug) }, true));
     return result ?? missing();
+  }
+
+  async localDraftPreview() {
+    const items = await this.models.Challenge.aggregate([
+      { $match: { catalogCurator: 'local-maintainer-seed', currentPublishedRevision: null } },
+      { $sort: { displayOrder: 1, slug: 1 } },
+      { $lookup: { from: this.models.Revision.collection.name, localField: '_id', foreignField: 'challenge',
+        as: 'revision', pipeline: [{ $sort: { revisionNumber: -1 } }, { $limit: 1 }] } },
+      { $unwind: '$revision' },
+      { $match: { 'revision.publishedAt': null, 'revision.certification': null } },
+      { $project: { _id: 0, slug: 1, displayOrder: 1, revisionId: '$revision._id',
+        revisionNumber: '$revision.revisionNumber', title: '$revision.content.title',
+        technology: '$revision.content.technology', difficulty: '$revision.content.difficulty',
+        description: '$revision.content.description', timeLimitSeconds: '$revision.content.timeLimitSeconds',
+        baseXP: '$revision.content.baseXP', prompt: '$revision.content.prompt',
+        expectedBehavior: '$revision.content.expectedBehavior', status: { $literal: 'draft' } } },
+    ]);
+    return { items };
   }
 
   async list(raw: unknown) {

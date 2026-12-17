@@ -1,6 +1,6 @@
 import type { Connection, Types } from 'mongoose';
 import { challengeModels } from '../challenges/models.js';
-import { ChallengeError, record, slugValue, type Difficulty, type StarterFile } from '../challenges/validation.js';
+import { ChallengeError, isDigest, record, slugValue, type Difficulty, type StarterFile } from '../challenges/validation.js';
 import type { CodeEvaluator } from '../evaluator/types.js';
 import type { XPService } from '../progression/service.js';
 import { arenaModels } from './models.js';
@@ -187,7 +187,7 @@ export class DebuggingService {
       challenge: challenge._id,
       publishedAt: { $ne: null },
     }).lean();
-    if (!revision) {
+    if (!revision || !isDigest(revision.content.runtimeDigest)) {
       throw new ChallengeError(404, 'Challenge resource unavailable');
     }
 
@@ -405,7 +405,7 @@ export class DebuggingService {
 
     const revision = await this.challenges.Revision.findById(sessionPrecheck.revisionId).lean();
     const suite = await this.challenges.TestSuite.findOne({ revision: sessionPrecheck.revisionId }).lean();
-    if (!revision || !suite) {
+    if (!revision || !revision.publishedAt || !isDigest(revision.content.runtimeDigest) || !suite) {
       throw new ChallengeError(503, 'Challenge evaluation data unavailable');
     }
 

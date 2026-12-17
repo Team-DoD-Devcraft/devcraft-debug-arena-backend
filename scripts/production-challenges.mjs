@@ -1,12 +1,13 @@
+import { additionalDraftSpecs } from './additional-draft-specs.mjs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { durations, isDigest, parseContent, parseSuite } from '../src/challenges/validation.ts';
+import { durations, isDigest, parseContent, parseDraftContent, parseSuite } from '../src/challenges/validation.ts';
 
 function digestContent(files) {
   return 'sha256:' + createHash('sha256').update(JSON.stringify(files)).digest('hex');
 }
 
-export function productionChallengeDrafts(runtimeDigest) {
+function challengeSpecs(runtimeDigest) {
   const specs = [
     {
       slug: 'react-counter-bug',
@@ -226,8 +227,24 @@ export function productionChallengeDrafts(runtimeDigest) {
     },
   ];
 
+  return specs;
+}
+
+export function productionChallengeMetadata() {
+  return challengeSpecs().map(({ slug, content }) => ({ slug, title: content.title }));
+}
+
+export function productionChallengeDrafts(runtimeDigest) {
+  return buildDrafts(challengeSpecs(runtimeDigest), parseContent);
+}
+
+export function localChallengeDrafts(runtimeDigest) {
+  return buildDrafts([...challengeSpecs(runtimeDigest), ...additionalDraftSpecs(runtimeDigest)], parseDraftContent);
+}
+
+function buildDrafts(specs, validateContent) {
   return specs.map(spec => {
-    const content = parseContent(spec.content);
+    const content = validateContent(spec.content);
     const referenceFixDigest = digestContent(spec.referenceFiles);
     const suite = parseSuite({ cases: spec.cases, referenceFixDigest });
     return {
@@ -251,7 +268,7 @@ async function main() {
     throw new Error('Supply CHALLENGE_RUNTIME_DIGEST for the actual pinned evaluator image.');
   }
 
-  const drafts = productionChallengeDrafts(digest ?? 'sha256:' + '0'.repeat(64));
+  const drafts = digest === undefined ? buildDrafts(challengeSpecs(), parseDraftContent) : productionChallengeDrafts(digest);
   if (!apply) {
     for (const draft of drafts) {
       console.log(
