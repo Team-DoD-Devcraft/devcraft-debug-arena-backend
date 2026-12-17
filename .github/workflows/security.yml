@@ -1,0 +1,85 @@
+name: Security & Secret Hygiene Checks
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  secret-hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify no .env secret files are committed
+        run: |
+          if git ls-files | grep -E '(^|/)\.env(\.|$)' | grep -vE '\.env(\.[^.]+)?\.example$'; then
+            echo "ERROR: Environment secret file detected in git index!"
+            exit 1
+          fi
+          echo "Verified: zero .env secret files committed."
+
+      - name: Scan tracked files for leaked credential patterns
+        run: |
+          python3 - <<'EOF'
+          import re, subprocess, sys
+
+          files = subprocess.check_output(['git', 'ls-files'], text=True).splitlines()
+          patterns = [
+              ('MongoDB credentials', re.compile(r'mongodb(?:\+srv)?://[^:\s<>"\']+:[^@\s<>"\']+@')),
+              ('Private key block', re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')),
+              ('GitHub token', re.compile(r'\bgh[pousr]_[A-Za-z0-9_]{20,}\b')),
+              ('AWS access key', re.compile(r'\bAKIA[0-9A-Z]{16}\b')),
+          ]
+
+          hits = []
+          for path in files:
+              if path.endswith(('.png', '.jpg', '.pdf', '.lock', '.example')):
+                  continue
+              try:
+                  with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+                      for idx, line in enumerate(f, 1):
+                          for label, rx in patterns:
+                              if rx.search(line):
+                                  hits.append(f'{path}:{idx} [{label}]')
+              except OSError:
+                  continue
+
+          if hits:
+              print('ERROR: Potential secrets detected in tracked files:')
+              for h in hits:
+                  print(' -', h)
+              sys.exit(1)
+          print('Verified: no credential patterns matched in tracked files.')
+          EOF
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          cache: 'npm'
+
+      - name: Verify lockfile integrity
+        run: npm ci --ignore-scripts
+
+      - name: Audit production dependencies (blocking on high/critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit development dependencies separately (advisory)
+        continue-on-error: true
+        run: npm audit --audit-level=high
