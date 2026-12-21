@@ -19,12 +19,12 @@ jobs:
 
     steps:
       - name: Checkout Debug Arena backend
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: devcraft-debug-arena-backend
 
       - name: Checkout sibling frontend contract files (develop)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: Team-DoD-Devcraft/devcraft
           ref: develop
