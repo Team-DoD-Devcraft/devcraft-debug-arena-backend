@@ -16,9 +16,8 @@ import {
   requestsPerMinute,
 } from './config/env.js';
 import { identityConfig } from './config/identity.js';
-import { createHttpCertificationProvider } from './evaluator/certification-provider.js';
-import { DockerEvaluator } from './evaluator/docker-evaluator.js';
-import { IsolatedProcessEvaluator } from './evaluator/sandbox.js';
+import { createHttpCertificationProvider, trustedDraftProvider } from './evaluator/certification-provider.js';
+import { DockerEvaluator, resolveDockerImage } from './evaluator/docker-evaluator.js';
 import { BackgroundScheduler } from './jobs/scheduler.js';
 import { LeaderboardService, type PublishResult } from './leaderboard/service.js';
 import { shutdown } from './lifecycle.js';
@@ -38,26 +37,22 @@ async function start(): Promise<void> {
   const limit = requestsPerMinute(process.env.RATE_LIMIT_PER_MINUTE);
   const timeoutMs = evaluatorTimeoutMs(process.env.EVALUATOR_TIMEOUT_MS);
   const mode = evaluatorMode(process.env);
-  const image = evaluatorImage(process.env);
+  if (mode !== 'docker') throw new Error('Serving certified challenges requires Docker.');
+  const image = await resolveDockerImage(evaluatorImage(process.env));
   const schedule = leaderboardScheduleConfig(process.env);
   const certUrl = certificationUrl(process.env);
   optionalServiceUrl(process.env, 'CENTRAL_ROSTER_URL');
   optionalServiceUrl(process.env, 'MENTORSHIP_REWARD_WEBHOOK_URL');
   const certToken = process.env.CERTIFICATION_AUTH_TOKEN?.trim() || undefined;
 
-  const catalog = new ChallengeCatalog(
-    mongoose.connection,
-    certUrl ? createHttpCertificationProvider(certUrl, certToken) : undefined,
-  );
   const xpService = new XPService(mongoose.connection);
   const leaderboardService = new LeaderboardService(mongoose.connection, schedule);
   const rateLimiter = createMongoRateLimiter(mongoose.connection);
-  const evaluator = mode === 'isolated-process-dev'
-    ? (() => {
-        console.warn('WARNING: EVALUATOR_MODE=isolated-process-dev is active (host child process, not OS-container isolated).');
-        return new IsolatedProcessEvaluator({ timeoutMs });
-      })()
-    : new DockerEvaluator({ image, timeoutMs });
+  const evaluator = new DockerEvaluator({ image, timeoutMs });
+  const catalog = new ChallengeCatalog(
+    mongoose.connection,
+    certUrl ? createHttpCertificationProvider(certUrl, certToken) : trustedDraftProvider(evaluator, image),
+  );
   const retentionService = new RetentionService(mongoose.connection);
 
   let gateway: RealtimeGateway | undefined;

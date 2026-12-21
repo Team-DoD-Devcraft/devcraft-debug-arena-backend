@@ -16,6 +16,8 @@
     "benchmark:d14": "node --import tsx scripts/benchmark-d14.mjs",
     "demo:local": "node --import tsx scripts/local-demo-harness.mjs",
     "db:check": "tsx src/scripts/check-database.ts",
+    "verify:docker": "node --import tsx scripts/verify-docker-challenges.mjs",
+    "verify:browser": "node --import tsx --test scripts/verify-arena-browser.mjs",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "start": "node dist/server.js"

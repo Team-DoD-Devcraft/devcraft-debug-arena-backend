@@ -1,3 +1,4 @@
+import { binding as bind, digest } from '../src/challenges/certification.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { IsolatedProcessEvaluator } from '../src/evaluator/sandbox.ts';
@@ -119,16 +120,9 @@ test('certifyDraftWithEvaluator verifies starter fails and reference fix passes'
   });
   const suite = {
     cases: [{ testId: 'adds-two', description: 'Adds two', testScript: 'test("adds", () => expect(observe(1)).toBe(3));' }],
-    referenceFixDigest: 'sha256:' + 'b'.repeat(64),
+    referenceFixDigest: digest([{ path: 'src/counter.js', content: 'export const next = n => n + 2;' }]),
   };
-  const binding = {
-    revisionId: 'rev-1',
-    draftVersion: 1,
-    starterDigest: 'sha256:' + 'c'.repeat(64),
-    suiteDigest: 'sha256:' + 'd'.repeat(64),
-    referenceFixDigest: suite.referenceFixDigest,
-    runtimeDigest: draftContent.runtimeDigest,
-  };
+  const binding = bind('rev-1', 1, draftContent, suite);
 
   const badRef = await certifyDraftWithEvaluator(
     evaluator,

@@ -53,7 +53,7 @@ function createExpect() {
       toEqual(expected: unknown) {
         let equal = false;
         try {
-          assert.deepEqual(actual, expected);
+          assert.deepStrictEqual(structuredClone(actual), structuredClone(expected));
           equal = true;
         } catch {
           equal = false;
@@ -63,7 +63,7 @@ function createExpect() {
       toStrictEqual(expected: unknown) {
         let equal = false;
         try {
-          assert.deepStrictEqual(actual, expected);
+          assert.deepStrictEqual(structuredClone(actual), structuredClone(expected));
           equal = true;
         } catch {
           equal = false;
@@ -258,6 +258,7 @@ function runJudge(): void {
         const script = new vm.Script(testCase.compiledCode, { filename: `${testCase.testId}.test.js` });
         script.runInContext(judgeContext, { timeout: remainingMs() });
 
+        if (!registered.length) throw new Error('Missing registered behavioral test');
         for (const entry of registered) {
           if (Date.now() - startedAt >= data.timeoutMs) {
             throw Object.assign(new Error('Script execution timed out'), { name: 'TimeoutError' });
@@ -285,7 +286,7 @@ function runJudge(): void {
           });
           return;
         }
-        const message = scrubLine(err instanceof Error ? err.message : String(err));
+        const message = 'Behavior did not satisfy the private test.';
         pushBounded(terminalLogs, `${testCase.description}: ${message}`);
         failedTests.push({
           testId: testCase.testId,

@@ -1,6 +1,6 @@
 # Debug Arena challenge management
 
-A curator creates a draft, edits its content, and attaches a private Jest suite. Learners see a challenge only after a trusted evaluation certifies that exact draft and publication succeeds. The shipped application has no certification provider. A valid, complete publication request therefore returns HTTP 503 until Prompt 2 supplies the evaluator. The mock provider exists only in the replica-set tests.
+A curator creates a draft, edits its content, and attaches a private Jest suite. Learners see a challenge only after a trusted evaluation certifies that exact draft and publication succeeds. With an empty CERTIFICATION_URL, Docker certifies the nine bundled challenge definitions against their repository-owned private suites and reference files. An explicitly configured remote provider supplies evidence through the existing trust channel.
 
 ## Access and persistence
 
@@ -131,3 +131,30 @@ The imported slugs are react-counter-bug (300 s), missing-effect-dependency (180
 ## Verification
 
 Run `npm run typecheck`, `npm run build`, and `npm test` on Node 24. Catalog integration tests start their own single-member MongoDB 7.0.24 replica set on loopback using mongodb-memory-server-core. Its binary is cached in the ignored .npm-cache/mongodb-binaries directory; a cold test run requires download access or the cached binary. Tests use a generated replica-set URI and never load the application's Atlas configuration.
+
+## Publication review for the nine Atlas drafts
+
+The read-only inventory found all nine existing revisions at draft version 1 and catalog version 0. Each starter, editable path list, suite and reference digest matched the trusted definitions. Each revision needs its runtime digest set. The Docker image ID used in disposable certification was `sha256:bbaaa122bfefaa6522a870a1f3a90e6e970e89efe489acb974bac870387c7118`.
+
+| Challenge slug | Existing revision ID |
+| --- | --- |
+| react-counter-bug | 6b23f70afc214830a9f5f945 |
+| missing-effect-dependency | 6b23f70bfc214830a9f5f948 |
+| api-response-handling | 6b23f70cfc214830a9f5f94b |
+| rate-limit-window-bug | 6b23f70dfc214830a9f5f94e |
+| incorrect-array-filtering | 6b240b74363f63d52226d950 |
+| incorrect-loop-condition | 6b240b75363f63d52226d953 |
+| async-await-bug | 6b240b76363f63d52226d956 |
+| race-condition | 6b240b77363f63d52226d959 |
+| incorrect-state-management | 6b240b78363f63d52226d95c |
+
+After review and authorization, use the Atlas-backed arena API with a central access token carrying the configured curator role and scopes. Local student signup issues the student role and `arena:play` scope. The repository's disposable browser test uses an ephemeral test issuer key for its curator. A shared deployment requires an authorized curator from its own identity provider.
+
+1. Verify `docker image inspect --format '{{.Id}}' devcraft-arena-evaluator:local` on the execution host and pin `EVALUATOR_IMAGE` to the reviewed ID. Start the updated backend with `EVALUATOR_MODE=docker` and an empty `CERTIFICATION_URL` for built-in certification.
+2. For each row, GET `/api/v1/admin/arena/revisions/{id}`. Confirm the slug, unpublished status, reviewed content and versions. If anything has changed since review, reconcile the current revision before writing.
+3. PATCH that same URL with `{"draftVersion":1,"content":{"runtimeDigest":"<reviewed Docker image ID>"}}`. Capture the returned version. This preserves the challenge, revision and private suite.
+4. POST `/api/v1/admin/arena/revisions/{id}/publish` with the returned draft version and reviewed catalog version, normally `{"draftVersion":2,"catalogVersion":0}`. The server runs the starter and reference against its trusted suite and seals the suite in the publication transaction. Record the revision ID, returned catalog version and publication timestamp.
+5. Confirm the first slug in the authenticated learner catalog before continuing. On an interrupted response, re-read the revision. An already current, published revision is complete. A pinned but unpublished revision can resume at publication after checking its version. A conflict or failed certification warrants inspection before proceeding to the next row.
+6. After all nine succeed, check the learner catalog and the signed-in **Available Challenges** section with draft preview disabled.
+
+To repeat the disposable checks from the backend on Node 24, run `npm run verify:docker`. For the browser integration, build the sibling central auth backend and the arena backend, then run `npm run verify:browser` with the sibling frontend dependencies and Microsoft Edge installed.
