@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "test": "node --import tsx --test tests/*.test.mjs",
+    "test": "node --import tsx --test --test-concurrency=1 tests/*.test.mjs",
     "import:challenge-drafts": "node --import tsx scripts/import-challenge-drafts.mjs",
     "seed:local-drafts": "node --import tsx scripts/seed-local-drafts.mjs",
     "import:production-challenges": "node --import tsx scripts/production-challenges.mjs",
@@ -19,6 +19,9 @@
     "verify:docker": "node --import tsx scripts/verify-docker-challenges.mjs",
     "verify:browser": "node --import tsx --test scripts/verify-arena-browser.mjs",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "format": "prettier --write \"src/**/*.{ts,mjs}\"",
+    "format:check": "prettier --check \"src/**/*.{ts,mjs}\"",
     "build": "tsc",
     "start": "node dist/server.js"
   },
@@ -32,11 +35,17 @@
     "typescript": "~5.9.3"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/cors": "^2.8.19",
     "@types/express": "^4.17.25",
     "@types/node": "^24.19.5",
-    "mongodb-memory-server-core": "^10.4.3",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "globals": "^17.15.0",
+    "mongodb-memory-server-core": "12.1.0",
+    "prettier": "^3.10.3",
     "socket.io-client": "^4.8.4",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.15",
+    "typescript-eslint": "^8.76.0"
   }
 }

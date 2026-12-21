@@ -1,0 +1,11 @@
+name: Feature Request
+description: Propose a Debug Arena backend enhancement
+title: "[Feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Summary
+    validations:
+      required: true

@@ -1,0 +1,11 @@
+name: Bug Report
+description: Report a defect in the Debug Arena backend API or evaluator
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Describe the bug
+    validations:
+      required: true
