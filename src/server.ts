@@ -60,15 +60,15 @@ async function start(): Promise<void> {
     : new DockerEvaluator({ image, timeoutMs });
   const retentionService = new RetentionService(mongoose.connection);
 
-  let gateway: RealtimeGateway | undefined;
+  const gatewayRef: { current?: RealtimeGateway } = {};
   const realtimeProxy: SessionRealtimePublisher = {
     publishSessionEvent(sessionId, eventName, version, payload) {
-      gateway?.publishSessionEvent(sessionId, eventName, version, payload);
+      gatewayRef.current?.publishSessionEvent(sessionId, eventName, version, payload);
     },
   };
 
   const onLeaderboardPublished = ({ publicationId, publishedAt, nextUpdateAt }: PublishResult) => {
-    gateway?.publishLeaderboardUpdated({ publicationId, publishedAt, nextUpdateAt });
+    gatewayRef.current?.publishLeaderboardUpdated({ publicationId, publishedAt, nextUpdateAt });
   };
   const debuggingService = new DebuggingService(mongoose.connection, evaluator, xpService, {
     realtime: realtimeProxy,
@@ -90,7 +90,7 @@ async function start(): Promise<void> {
   );
   // Register Express on the HTTP server before attaching Socket.IO so Socket.IO intercepts /socket.io cleanly.
   const server = createServer(app);
-  gateway = new RealtimeGateway(server, mongoose.connection, config.frontendOrigin, identity);
+  gatewayRef.current = new RealtimeGateway(server, mongoose.connection, config.frontendOrigin, identity);
 
   let stopping = false;
   const stopped = new Promise<void>((resolve) => {
@@ -128,7 +128,7 @@ async function start(): Promise<void> {
     console.log(`DevCraft Debug Arena API listening on port ${config.port}`);
     await stopped;
     scheduler.stop();
-    await shutdown(server, disconnectDatabase, () => (gateway ? gateway.close() : Promise.resolve()));
+    await shutdown(server, disconnectDatabase, () => (gatewayRef.current ? gatewayRef.current.close() : Promise.resolve()));
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Server startup failed.');
     process.exitCode = 1;

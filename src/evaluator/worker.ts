@@ -51,7 +51,7 @@ function createExpect() {
         check(Object.is(actual, expected), `Expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`);
       },
       toEqual(expected: unknown) {
-        let equal = false;
+        let equal: boolean;
         try {
           assert.deepEqual(actual, expected);
           equal = true;
@@ -61,7 +61,7 @@ function createExpect() {
         check(equal, `Expected deep equality with ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`);
       },
       toStrictEqual(expected: unknown) {
-        let equal = false;
+        let equal: boolean;
         try {
           assert.deepStrictEqual(actual, expected);
           equal = true;
