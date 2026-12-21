@@ -15,6 +15,7 @@ function createSimulatedContainerEvaluator(options = {}) {
   let spawnedArgs = [];
 
   const evaluator = new DockerEvaluator({
+    image: 'sha256:' + 'a'.repeat(64),
     timeoutMs: options.timeoutMs ?? 3000,
     spawner: spec => {
       spawnedArgs = spec.args;
@@ -85,6 +86,7 @@ test('env configuration enforces docker mode in production and validates image r
 test('fails safely with infra_error when Docker is unavailable without falling back to host execution', async () => {
   let hostCodeRan = false;
   const fakeMissingDocker = new DockerEvaluator({
+    image: 'sha256:' + 'a'.repeat(64),
     spawner: () => {
       const emitter = new EventEmitter();
       emitter.stdin = new PassThrough();
@@ -226,6 +228,7 @@ test('enforces timeouts, CPU loops, output size caps, memory OOM classification,
 
   // 4) Simulated container OOM (exit code 137) classifies as failed_resource_limit.
   const oomEvaluator = new DockerEvaluator({
+    image: 'sha256:' + 'a'.repeat(64),
     spawner: () => {
       const child = new EventEmitter();
       child.stdin = new PassThrough();
@@ -249,4 +252,15 @@ test('enforces timeouts, CPU loops, output size caps, memory OOM classification,
     testCases: [{ testId: 't', description: 't', testScript: 'test("t", () => expect(observe()).toBe(1));' }],
   });
   assert.equal(oomRes.verdict, 'failed_resource_limit');
+});
+
+test('an incompatible certified runtime is rejected before spawning a container', async () => {
+  let spawned = false;
+  const evaluator = new DockerEvaluator({
+    image: 'sha256:' + 'a'.repeat(64),
+    spawner: () => { spawned = true; throw new Error('Unexpected spawn'); },
+  });
+  const result = await evaluator.evaluate({ runtimeDigest: 'sha256:' + 'b'.repeat(64), testCases: [] });
+  assert.equal(result.verdict, 'infra_error');
+  assert.equal(spawned, false);
 });

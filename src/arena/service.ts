@@ -187,7 +187,7 @@ export class DebuggingService {
       challenge: challenge._id,
       publishedAt: { $ne: null },
     }).lean();
-    if (!revision || !isDigest(revision.content.runtimeDigest)) {
+    if (!revision || !isDigest(revision.content.runtimeDigest) || revision.certification?.runtimeDigest !== revision.content.runtimeDigest) {
       throw new ChallengeError(404, 'Challenge resource unavailable');
     }
 
@@ -405,7 +405,8 @@ export class DebuggingService {
 
     const revision = await this.challenges.Revision.findById(sessionPrecheck.revisionId).lean();
     const suite = await this.challenges.TestSuite.findOne({ revision: sessionPrecheck.revisionId }).lean();
-    if (!revision || !revision.publishedAt || !isDigest(revision.content.runtimeDigest) || !suite) {
+    if (!revision || !revision.publishedAt || !isDigest(revision.content.runtimeDigest)
+        || revision.certification?.runtimeDigest !== revision.content.runtimeDigest || !suite) {
       throw new ChallengeError(503, 'Challenge evaluation data unavailable');
     }
 

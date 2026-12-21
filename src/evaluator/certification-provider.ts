@@ -1,3 +1,5 @@
+import { binding, digest } from '../challenges/certification.js';
+import { localChallengeDrafts } from '../challenges/trusted-drafts.mjs';
 import { randomUUID } from 'node:crypto';
 import type {
   CertificationBinding,
@@ -59,6 +61,9 @@ export async function certifyDraftWithEvaluator(
   referenceFiles: StarterFile[],
 ): Promise<CertificationEvidence | null> {
   if (!isDigest(content.runtimeDigest) || expected.runtimeDigest !== content.runtimeDigest) return null;
+  const actual = binding(expected.revisionId, expected.draftVersion, content, suite);
+  if (Object.entries(actual).some(([k, v]) => expected[k as keyof CertificationBinding] !== v)
+      || digest(referenceFiles) !== expected.referenceFixDigest || !suite.cases.length) return null;
   const starterEditable = content.starterFiles.filter(file => content.editablePaths.includes(file.path));
   const starterRun = await evaluator.evaluate({
     sessionId: 'certify-starter',
@@ -73,7 +78,8 @@ export async function certifyDraftWithEvaluator(
     testCases: suite.cases,
   });
 
-  if (starterRun.verdict !== 'failed_assertion' && starterRun.verdict !== 'failed_compile') {
+  if (starterRun.verdict !== 'failed_assertion' || !starterRun.failedTests.some(failure =>
+    suite.cases.some(test => test.testId === failure.testId))) {
     return null;
   }
 
@@ -90,7 +96,8 @@ export async function certifyDraftWithEvaluator(
     testCases: suite.cases,
   });
 
-  if (referenceRun.verdict !== 'passed') {
+  if (referenceRun.verdict !== 'passed' || referenceRun.passedTests !== suite.cases.length
+      || referenceRun.totalTests !== suite.cases.length || referenceRun.failedTests.length !== 0) {
     return null;
   }
 
@@ -99,5 +106,19 @@ export async function certifyDraftWithEvaluator(
     evidenceId: randomUUID(),
     starterFailedIntendedTest: true,
     referencePassedAll: true,
+  };
+}
+
+export function trustedDraftProvider(evaluator: CodeEvaluator, runtimeId: string): CertificationProvider {
+  const drafts = localChallengeDrafts(runtimeId);
+  return async expected => {
+    if (expected.runtimeDigest !== runtimeId) return null;
+    for (const { content, suite, referenceFiles } of drafts) {
+      const candidate = binding(expected.revisionId, expected.draftVersion, content, suite);
+      if (Object.entries(candidate).every(([k, v]) => expected[k as keyof CertificationBinding] === v)) {
+        return certifyDraftWithEvaluator(evaluator, expected, content, suite, referenceFiles);
+      }
+    }
+    return null;
   };
 }
