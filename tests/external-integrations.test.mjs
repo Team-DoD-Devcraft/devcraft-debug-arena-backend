@@ -192,6 +192,11 @@ test('Workspace and Dojo XP ingestion adapters enforce scopes, idempotency, and 
 });
 
 test('Mentorship weekly rewards endpoint and webhook adapter deliver finalized tier entitlements idempotently', async () => {
+  // Mark test learners as having completed at least one challenge to qualify for leaderboard ranking.
+  await xpService.models.LearnerProfile.updateMany(
+    { userId: { $in: ['roster-u1', 'roster-u2'] } },
+    { $set: { distinctSolvedCount: 1 } },
+  );
   // Finalize closed week 2026-11-30 (froze 2026-12-08T00:00:00Z; current time is > freeze).
   const fin = await api('POST', '/api/v1/internal/leaderboards/weekly/2026-11-30/finalize', 'svc-lb', 'producer', 'internal leaderboard:write', {
     force: true,

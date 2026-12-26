@@ -25,7 +25,7 @@
 ## Fail-Closed Policy
 
 - `EVALUATOR_MODE` defaults to `docker` and **never** silently falls back to host execution when Docker is missing, the daemon is stopped, or the image is absent — submissions safely settle as `infra_error` without deducting learner hearts.
-- `EVALUATOR_MODE=isolated-process-dev` is rejected in `NODE_ENV=production` and is strictly for local non-production convenience when Docker is unavailable.
+- The public arena server requires Docker in every environment. It resolves the configured image at startup and passes the certified image ID to Docker with `--pull=never`. A missing pinned image or mismatched revision fails closed.
 
 ## Windows 11 / WSL2 Setup
 

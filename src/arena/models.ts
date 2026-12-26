@@ -20,6 +20,9 @@ export const ATTEMPT_STATUSES = [
 ] as const;
 export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];
 
+export const REWARD_STATUSES = ['available', 'claimed', 'exhausted'] as const;
+export type RewardStatus = (typeof REWARD_STATUSES)[number];
+
 const nonNegInt = { type: Number, required: true, min: 0, validate: Number.isSafeInteger } as const;
 
 const fileEntrySchema = new Schema(
@@ -39,6 +42,8 @@ const debugSessionSchema = new Schema(
     revisionNumber: { ...nonNegInt, min: 1 },
     status: { type: String, required: true, enum: SESSION_STATUSES, default: 'active' },
     livesRemaining: { ...nonNegInt, max: 3, default: 3 },
+    practiceMode: { type: Boolean, required: true, default: false },
+    rewardEligible: { type: Boolean, required: true, default: true },
     timeLimitSeconds: { ...nonNegInt, min: 60, max: 300 },
     baseXP: nonNegInt,
     startedAt: { type: Date, required: true },
@@ -121,6 +126,22 @@ debugAttemptSchema.index(
 );
 debugAttemptSchema.index({ submittedAt: 1 });
 
+const challengeRewardStateSchema = new Schema(
+  {
+    userId: { type: String, required: true },
+    challengeId: { type: Schema.Types.ObjectId, ref: 'DebugChallenge', required: true },
+    challengeSlug: { type: String, required: true },
+    rewardStatus: { type: String, required: true, enum: REWARD_STATUSES, default: 'available' },
+    remainingLives: { ...nonNegInt, max: 3, default: 3 },
+    claimedAt: { type: Date, default: null },
+    exhaustedAt: { type: Date, default: null },
+    winningSessionId: { type: Schema.Types.ObjectId, ref: 'DebugSession', default: null },
+    xpEventId: { type: Schema.Types.ObjectId, ref: 'XPEvent', default: null },
+  },
+  { collection: 'challenge_reward_states', timestamps: true, strict: 'throw' },
+);
+challengeRewardStateSchema.index({ userId: 1, challengeId: 1 }, { unique: true });
+
 export function arenaModels(connection: Connection) {
   function model<S extends Schema>(name: string, schema: S): Model<InferSchemaType<S>> {
     return (connection.models[name] as Model<InferSchemaType<S>> | undefined)
@@ -129,5 +150,6 @@ export function arenaModels(connection: Connection) {
   return {
     DebugSession: model('DebugSession', debugSessionSchema),
     DebugAttempt: model('DebugAttempt', debugAttemptSchema),
+    ChallengeRewardState: model('ChallengeRewardState', challengeRewardStateSchema),
   };
 }

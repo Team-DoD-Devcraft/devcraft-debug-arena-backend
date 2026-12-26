@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { promisify } from 'node:util';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -86,9 +87,18 @@ function transpileFile(filePath: string, source: string): { code?: string; error
   return { code: result.outputText, errors: [] };
 }
 
+export async function resolveDockerImage(image: string): Promise<string> {
+  const { stdout } = await promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', '--', image],
+    { timeout: 5000, windowsHide: true, maxBuffer: 4096 });
+  const id = stdout.trim();
+  if (!/^sha256:[a-f0-9]{64}$/.test(id)) throw new Error('Invalid Docker image identity');
+  return id;
+}
+
 export function buildDockerRunArgs(image: string, containerName: string): string[] {
   return [
     'run',
+    '--pull=never',
     '--rm',
     '-i',
     '--init',
@@ -183,6 +193,13 @@ export class DockerEvaluator implements CodeEvaluator {
     const effectiveTimeoutMs = Math.min(this.timeoutMs, request.timeoutMs ?? this.timeoutMs);
 
     try {
+      const imageId = /^sha256:[a-f0-9]{64}$/.test(this.image) ? this.image
+        : await resolveDockerImage(this.image).catch(() => null);
+      if (!imageId || imageId !== request.runtimeDigest) {
+        return { verdict: 'infra_error', passedTests: 0, totalTests: request.testCases.length, failedTests: [],
+          diagnostics: { terminalLogs: [], browserLogs: [], compilerErrors: ['Certified runtime unavailable'] },
+          executionTimeMs: 0, queueTimeMs, memoryBytes: 0 };
+      }
       return await this.executeIsolated(request, effectiveTimeoutMs, queueTimeMs);
     } finally {
       this.semaphore.release();
@@ -260,7 +277,7 @@ export class DockerEvaluator implements CodeEvaluator {
       ?? '';
 
     const containerName = `dc-eval-${randomUUID()}`;
-    const args = buildDockerRunArgs(this.image, containerName);
+    const args = buildDockerRunArgs(request.runtimeDigest, containerName);
 
     return new Promise(resolve => {
       let settled = false;
