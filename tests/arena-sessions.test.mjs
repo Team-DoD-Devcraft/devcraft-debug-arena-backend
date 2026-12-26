@@ -172,7 +172,7 @@ test('TC-F03-01: three distinct failures consume 3 -> 2 -> 1 -> 0 hearts, end se
   assert.equal((await api('POST', `/api/v1/arena/sessions/${sessionId}/attempts`, 'learner-hearts', wrongCode)).status, 409);
 });
 
-test('TC-F03-02: winning calculates Base XP + 2*seconds + 50*hearts, enforces distinct solves and repeat wins', async () => {
+test('TC-F03-02: winning calculates Base XP + 1*seconds + 50*hearts, enforces one-time reward and unlimited practice replay', async () => {
   await publishChallenge('tc-f03-02', 100);
   const started = await api('POST', '/api/v1/arena/sessions', 'learner-win', { challengeSlug: 'tc-f03-02' });
   assert.equal(started.status, 201);
@@ -192,27 +192,34 @@ test('TC-F03-02: winning calculates Base XP + 2*seconds + 50*hearts, enforces di
   });
   assert.equal(win.status, 201);
   assert.equal(win.body.session.status, 'completed');
-  // Base 100 + 2 * 120 + 50 * 2 = 440
-  assert.equal(win.body.xpAward.amount, 440);
+  // Base 100 + 1 * 120 + 50 * 2 = 320
+  assert.equal(win.body.xpAward.amount, 320);
   assert.equal(win.body.xpAward.baseXP, 100);
-  assert.equal(win.body.xpAward.timeBonus, 240);
+  assert.equal(win.body.xpAward.timeBonus, 120);
   assert.equal(win.body.xpAward.livesBonus, 100);
+  assert.equal(win.body.xpAward.practiceMode, false);
+  assert.equal(win.body.xpAward.rewardStatus, 'claimed');
   assert.deepEqual(win.body.xpAward.newlyGrantedBadges, ['first-fix']);
 
-  // Second win on the same challenge earns its own session bounty (D01) but keeps distinct solved = 1 (D05).
+  // Second win on the same challenge enters Practice Mode (0 XP) and keeps distinct solved = 1.
   const replay = await api('POST', '/api/v1/arena/sessions', 'learner-win', { challengeSlug: 'tc-f03-02' });
   assert.equal(replay.status, 201);
+  assert.equal(replay.body.practiceMode, true);
+  assert.equal(replay.body.rewardStatus, 'claimed');
   const replayWin = await api('POST', `/api/v1/arena/sessions/${replay.body.id}/attempts`, 'learner-win', {
     code: 'export const next = n => n + 2;',
   });
   assert.equal(replayWin.status, 201);
+  assert.equal(replayWin.body.session.status, 'completed');
+  assert.equal(replayWin.body.xpAward.amount, 0);
+  assert.equal(replayWin.body.xpAward.practiceMode, true);
   assert.deepEqual(replayWin.body.xpAward.newlyGrantedBadges, []);
 
   const progress = await api('GET', '/api/v1/arena/me/progress', 'learner-win');
   assert.equal(progress.status, 200);
   assert.equal(progress.body.solved, 1);
   assert.equal(progress.body.activeBadgeCount, 1);
-  assert.ok(progress.body.totalXp > 440);
+  assert.equal(progress.body.totalXp, 320);
 });
 
 test('D02/D03 timing boundaries, surrender, infra faults, and in-progress revision isolation', async () => {

@@ -57,6 +57,7 @@ export interface ArenaWinInput {
   remainingHearts: number;
   earnedXP: number;
   awardedAt: Date;
+  awardXP?: boolean;
 }
 
 export interface RosterInput {
@@ -146,47 +147,52 @@ export class XPService {
 
   async recordArenaWin(input: ArenaWinInput, session: ClientSession) {
     await this.ensureLearner(input.userId, undefined, session);
-    const sourceEventId = input.sessionId.toHexString();
-    const canonicalHash = payloadDigest({
-      userId: input.userId,
-      sourceType: 'debug_arena',
-      amount: input.earnedXP,
-      debugResultId: input.attemptId.toHexString(),
-      challengeId: input.challengeId.toHexString(),
-      revisionId: input.revisionId.toHexString(),
-      baseXP: input.baseXP,
-      remainingSeconds: input.remainingSeconds,
-      remainingHearts: input.remainingHearts,
-    });
+    const shouldAwardXP = input.awardXP !== false && input.earnedXP > 0;
+    let xpEvent: InstanceType<typeof this.models.XPEvent> | null = null;
 
-    const existing = await this.models.XPEvent.findOne({ producer: 'arena', sourceEventId }).session(session);
-    if (existing) {
-      if (existing.payloadHash !== canonicalHash) {
-        throw new ChallengeError(409, 'Conflicting duplicate Arena award');
-      }
-      return { xpEvent: existing, newlyGrantedBadges: [] as BadgeKey[], isNewDistinctSolve: false };
-    }
-
-    const xpEvent = new this.models.XPEvent({
-      userId: input.userId,
-      amount: input.earnedXP,
-      sourceType: 'debug_arena',
-      producer: 'arena',
-      sourceEventId,
-      payloadHash: canonicalHash,
-      debugResultId: input.attemptId.toHexString(),
-      challengeId: input.challengeId,
-      challengeSlug: input.challengeSlug,
-      revisionId: input.revisionId,
-      scoringInputs: {
+    if (shouldAwardXP) {
+      const sourceEventId = input.sessionId.toHexString();
+      const canonicalHash = payloadDigest({
+        userId: input.userId,
+        sourceType: 'debug_arena',
+        amount: input.earnedXP,
+        debugResultId: input.attemptId.toHexString(),
+        challengeId: input.challengeId.toHexString(),
+        revisionId: input.revisionId.toHexString(),
         baseXP: input.baseXP,
         remainingSeconds: input.remainingSeconds,
         remainingHearts: input.remainingHearts,
-        policyVersion: POLICY_VERSION,
-      },
-      awardedAt: input.awardedAt,
-    });
-    await xpEvent.save({ session });
+      });
+
+      const existing = await this.models.XPEvent.findOne({ producer: 'arena', sourceEventId }).session(session);
+      if (existing) {
+        if (existing.payloadHash !== canonicalHash) {
+          throw new ChallengeError(409, 'Conflicting duplicate Arena award');
+        }
+        return { xpEvent: existing, newlyGrantedBadges: [] as BadgeKey[], isNewDistinctSolve: false };
+      }
+
+      xpEvent = new this.models.XPEvent({
+        userId: input.userId,
+        amount: input.earnedXP,
+        sourceType: 'debug_arena',
+        producer: 'arena',
+        sourceEventId,
+        payloadHash: canonicalHash,
+        debugResultId: input.attemptId.toHexString(),
+        challengeId: input.challengeId,
+        challengeSlug: input.challengeSlug,
+        revisionId: input.revisionId,
+        scoringInputs: {
+          baseXP: input.baseXP,
+          remainingSeconds: input.remainingSeconds,
+          remainingHearts: input.remainingHearts,
+          policyVersion: POLICY_VERSION,
+        },
+        awardedAt: input.awardedAt,
+      });
+      await xpEvent.save({ session });
+    }
 
     const existingSolve = await this.models.ChallengeSolve.findOne({
       userId: input.userId,
@@ -270,7 +276,7 @@ export class XPService {
     await this.models.LearnerProfile.updateOne(
       { userId: input.userId },
       {
-        $inc: { totalXP: input.earnedXP, arenaXP: input.earnedXP },
+        ...(shouldAwardXP ? { $inc: { totalXP: input.earnedXP, arenaXP: input.earnedXP } } : {}),
         $set: {
           distinctSolvedCount: activeSolves.length,
           activeBadgeCount: activeBadges + (profile?.historicalBadgeCount ?? 0),
@@ -279,16 +285,18 @@ export class XPService {
       { session },
     );
 
-    await new this.models.OutboxEvent({
-      eventType: 'xp.recorded',
-      userId: input.userId,
-      xpEventId: xpEvent._id,
-      payload: {
-        amount: input.earnedXP,
-        awardedAt: input.awardedAt.toISOString(),
-        activeBadgeCount: activeBadges + (profile?.historicalBadgeCount ?? 0),
-      },
-    }).save({ session });
+    if (xpEvent) {
+      await new this.models.OutboxEvent({
+        eventType: 'xp.recorded',
+        userId: input.userId,
+        xpEventId: xpEvent._id,
+        payload: {
+          amount: input.earnedXP,
+          awardedAt: input.awardedAt.toISOString(),
+          activeBadgeCount: activeBadges + (profile?.historicalBadgeCount ?? 0),
+        },
+      }).save({ session });
+    }
 
     return { xpEvent, newlyGrantedBadges, isNewDistinctSolve };
   }
@@ -510,8 +518,8 @@ export class XPService {
     });
   }
 
-  async getLearnerProgress(userId: string, now = new Date()) {
-    await this.ensureLearner(userId);
+  async getLearnerProgress(userId: string, now = new Date(), username?: string) {
+    await this.ensureLearner(userId, username ? { username } : undefined);
     const profile = await this.models.LearnerProfile.findOne({ userId }).lean();
     const day = utcDayRange(now);
     const week = utcWeekWindow(now);

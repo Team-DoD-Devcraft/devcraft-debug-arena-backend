@@ -95,9 +95,11 @@ export function leaderboardRouters(
     return service.finalizeWeeklySnapshot(req.params.weekKey!, new Date(), force);
   }));
 
-  internalRouter.post('/rebuild', route(200, () => service.rebuild(
-    new Date(), options.allowUnscheduledRebuild === true, options.onPublished,
-  )));
+  internalRouter.post('/rebuild', internalJson, route(200, req => {
+    const force = options.allowUnscheduledRebuild === true
+      || Boolean(req.body && typeof req.body === 'object' && (req.body as { force?: unknown }).force === true);
+    return service.rebuild(new Date(), force, options.onPublished);
+  }));
 
   internalRouter.use(domainErrors);
 

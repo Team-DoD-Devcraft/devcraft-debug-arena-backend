@@ -4,6 +4,7 @@ import type { Access, IdentityConfig } from '../config/identity.js';
 
 export interface Principal {
   subject: string;
+  username?: string;
   access: Access[];
   scopes: string[];
 }
@@ -64,11 +65,15 @@ export function createTokenVerifier(config?: IdentityConfig) {
       }
       const roles = claimValues(payload, config.rolesClaim);
       const scopes = claimValues(payload, config.scopesClaim);
+      const username =
+        typeof payload.username === 'string' && payload.username.trim()
+          ? payload.username.trim()
+          : undefined;
       const access = (Object.keys(config.policies) as Access[]).filter(name => {
         const rule = config.policies[name];
         return rule.roles.some(role => roles.includes(role)) && rule.scopes.every(scope => scopes.includes(scope));
       });
-      return { principal: { subject: sub, access, scopes }, exp };
+      return { principal: { subject: sub, ...(username ? { username } : {}), access, scopes }, exp };
     } catch (error) {
       if (error instanceof errors.JWTInvalid || error instanceof errors.JWTClaimValidationFailed
           || error instanceof errors.JWTExpired || error instanceof errors.JWSInvalid

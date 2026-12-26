@@ -168,11 +168,16 @@ test('D06: competition ranks (1,1,3), zero-XP eligible learners, personal rank o
     ['zero-z', 'Zero Z'],
   ]) {
     const sync = await api('PUT', `/api/v1/internal/roster/${id}`, 'svc-roster', 'producer', 'internal roster:write', {
+      username: id,
       displayName: name,
       eligible: true,
     });
     assert.equal(sync.status, 200);
   }
+  await xpService.models.LearnerProfile.updateMany(
+    { userId: { $in: ['tie-b', 'tie-a', 'third-c', 'fourth-d', 'zero-z'] } },
+    { $set: { historicalSolveCount: 1 } },
+  );
 
   // Week 2026-11-30 (Mon 00:00 UTC) .. 2026-12-07 (Mon 00:00 UTC, exclusive)
   const awards = [
@@ -210,7 +215,7 @@ test('D06: competition ranks (1,1,3), zero-XP eligible learners, personal rank o
       { userId: 'tie-b', rank: 1, xp: 100 },
     ],
   );
-  // Personal rank outside top-2 includes zero-XP learners across full population (user-a & zero-z tie at rank 4).
+  // Personal rank outside top-2 includes zero-XP completed learners (user-a from earlier test has distinctSolvedCount=0 so excluded; zero-z is rank 4).
   assert.deepEqual(weeklyTop2.you, { rank: 4, score: 0, xp: 0 });
   assert.equal(weeklyTop2.updateIntervalHours, 24);
   assert.equal(weeklyTop2.scheduleTimezone, 'Asia/Colombo');

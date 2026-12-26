@@ -25,10 +25,15 @@ function connectionFailure(error: unknown): Error {
   return new Error('Could not reach MongoDB. Check cluster availability, DNS, network access, TLS, and the Atlas IP access list.');
 }
 
-export async function connectDatabase(uri: string): Promise<string> {
+export async function connectDatabase(
+  uri: string,
+  options?: { autoIndex?: boolean; autoCreate?: boolean },
+): Promise<string> {
   try {
     await mongoose.connect(uri, {
       dbName: databaseName,
+      autoIndex: options?.autoIndex ?? true,
+      autoCreate: options?.autoCreate ?? true,
       serverSelectionTimeoutMS: 10000,
       connectTimeoutMS: 10000,
     });

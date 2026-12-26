@@ -158,7 +158,21 @@ export class DebuggingService {
     return sessionDoc;
   }
 
-  async startSession(userId: string, rawBody: unknown) {
+  async getRewardStates(userId: string) {
+    const docs = await this.models.ChallengeRewardState.find({ userId }).lean();
+    return {
+      items: docs.map(doc => ({
+        challengeId: String(doc.challengeId),
+        challengeSlug: doc.challengeSlug,
+        rewardStatus: doc.rewardStatus,
+        remainingLives: doc.remainingLives,
+        claimedAt: doc.claimedAt ?? null,
+        exhaustedAt: doc.exhaustedAt ?? null,
+      })),
+    };
+  }
+
+  async startSession(userId: string, rawBody: unknown, username?: string) {
     const body = record(rawBody, ['challengeSlug', 'slug']);
     const slug = slugValue(body.challengeSlug ?? body.slug);
 
@@ -199,7 +213,26 @@ export class DebuggingService {
     const startedAt = new Date();
     const deadlineAt = new Date(startedAt.getTime() + revision.content.timeLimitSeconds * 1000);
 
-    await this.xpService.ensureLearner(userId);
+    await this.xpService.ensureLearner(userId, username ? { username } : undefined);
+
+    const rewardState = await this.models.ChallengeRewardState.findOneAndUpdate(
+      { userId, challengeId: challenge._id },
+      {
+        $setOnInsert: {
+          userId,
+          challengeId: challenge._id,
+          challengeSlug: challenge.slug,
+          rewardStatus: 'available',
+          remainingLives: 3,
+        },
+      },
+      { upsert: true, returnDocument: 'after' },
+    );
+
+    const rewardEligible =
+      rewardState.rewardStatus === 'available' && rewardState.remainingLives > 0;
+    const practiceMode = !rewardEligible;
+    const initialLives = rewardEligible ? rewardState.remainingLives : 3;
 
     const sessionDoc = new this.models.DebugSession({
       userId,
@@ -208,7 +241,9 @@ export class DebuggingService {
       revisionId: revision._id,
       revisionNumber: revision.revisionNumber,
       status: 'active',
-      livesRemaining: 3,
+      livesRemaining: initialLives,
+      practiceMode,
+      rewardEligible,
       timeLimitSeconds: revision.content.timeLimitSeconds,
       baseXP: revision.content.baseXP,
       startedAt,
@@ -222,6 +257,8 @@ export class DebuggingService {
 
     return {
       ...this.formatSession(sessionDoc.toObject()),
+      rewardStatus: rewardState.rewardStatus,
+      rewardRemainingLives: rewardState.remainingLives,
       serverTime: new Date().toISOString(),
       challenge: this.formatPublicChallenge(challenge.slug, revision),
     };
@@ -500,12 +537,14 @@ export class DebuggingService {
       await attempt.save({ session: dbSession });
 
       let xpAward: {
-        xpEventId: string;
+        xpEventId: string | null;
         amount: number;
         baseXP: number;
         timeBonus: number;
         livesBonus: number;
         newlyGrantedBadges: string[];
+        practiceMode: boolean;
+        rewardStatus: 'available' | 'claimed' | 'exhausted';
       } | null = null;
 
       if (evalResult.verdict === 'infra_error') {
@@ -518,9 +557,32 @@ export class DebuggingService {
         liveSession.stateVersion += 1;
         await liveSession.save({ session: dbSession });
       } else if (evalResult.verdict === 'passed') {
-        const timeBonus = 2 * attempt.receiptRemainingSeconds;
+        const timeBonus = attempt.receiptRemainingSeconds;
         const livesBonus = 50 * attempt.receiptLivesRemaining;
-        const earnedXP = liveSession.baseXP + timeBonus + livesBonus;
+        const potentialXP = liveSession.baseXP + timeBonus + livesBonus;
+
+        let claimedReward = null;
+        if (!liveSession.practiceMode) {
+          claimedReward = await this.models.ChallengeRewardState.findOneAndUpdate(
+            {
+              userId,
+              challengeId: liveSession.challengeId,
+              rewardStatus: 'available',
+              remainingLives: { $gt: 0 },
+            },
+            {
+              $set: {
+                rewardStatus: 'claimed',
+                claimedAt: settledAt,
+                winningSessionId: liveSession._id,
+              },
+            },
+            { session: dbSession, returnDocument: 'after' },
+          );
+        }
+
+        const awardXP = Boolean(claimedReward);
+        const earnedXP = awardXP ? potentialXP : 0;
 
         const win = await this.xpService.recordArenaWin(
           {
@@ -530,36 +592,80 @@ export class DebuggingService {
             challengeId: liveSession.challengeId as Types.ObjectId,
             challengeSlug: liveSession.challengeSlug,
             revisionId: liveSession.revisionId as Types.ObjectId,
-            baseXP: liveSession.baseXP,
+            baseXP: awardXP ? liveSession.baseXP : 0,
             remainingSeconds: attempt.receiptRemainingSeconds,
             remainingHearts: attempt.receiptLivesRemaining,
             earnedXP,
             awardedAt: settledAt,
+            awardXP,
           },
           dbSession,
         );
+
+        if (claimedReward && win.xpEvent) {
+          await this.models.ChallengeRewardState.updateOne(
+            { _id: claimedReward._id },
+            { $set: { xpEventId: win.xpEvent._id } },
+            { session: dbSession },
+          );
+        }
+
+        const currentReward = claimedReward
+          ?? await this.models.ChallengeRewardState.findOne({
+            userId,
+            challengeId: liveSession.challengeId,
+          }).session(dbSession);
 
         liveSession.status = 'completed';
         liveSession.settledAt = settledAt;
         liveSession.pendingAttemptId = null;
         liveSession.winningAttemptId = attempt._id;
         liveSession.xpAwarded = earnedXP;
-        liveSession.xpEventId = win.xpEvent._id;
+        liveSession.xpEventId = win.xpEvent?._id ?? null;
         liveSession.stateVersion += 1;
         await liveSession.save({ session: dbSession });
 
         xpAward = {
-          xpEventId: win.xpEvent.id,
+          xpEventId: win.xpEvent ? win.xpEvent.id : null,
           amount: earnedXP,
-          baseXP: liveSession.baseXP,
-          timeBonus,
-          livesBonus,
+          baseXP: awardXP ? liveSession.baseXP : 0,
+          timeBonus: awardXP ? timeBonus : 0,
+          livesBonus: awardXP ? livesBonus : 0,
           newlyGrantedBadges: win.newlyGrantedBadges,
+          practiceMode: !awardXP,
+          rewardStatus: (currentReward?.rewardStatus ?? (awardXP ? 'claimed' : 'claimed')) as 'available' | 'claimed' | 'exhausted',
         };
       } else {
         const nextLives = Math.max(0, liveSession.livesRemaining - 1);
         liveSession.livesRemaining = nextLives;
         liveSession.pendingAttemptId = null;
+        if (!liveSession.practiceMode) {
+          const updatedReward = await this.models.ChallengeRewardState.findOneAndUpdate(
+            {
+              userId,
+              challengeId: liveSession.challengeId,
+              rewardStatus: 'available',
+              remainingLives: { $gt: 0 },
+            },
+            {
+              $inc: { remainingLives: -1 },
+            },
+            { session: dbSession, returnDocument: 'after' },
+          );
+          if (updatedReward && updatedReward.remainingLives <= 0) {
+            await this.models.ChallengeRewardState.updateOne(
+              { _id: updatedReward._id, rewardStatus: 'available' },
+              {
+                $set: {
+                  remainingLives: 0,
+                  rewardStatus: 'exhausted',
+                  exhaustedAt: settledAt,
+                },
+              },
+              { session: dbSession },
+            );
+          }
+        }
         if (nextLives === 0) {
           liveSession.status = 'no_lives';
           liveSession.settledAt = settledAt;
@@ -613,7 +719,7 @@ export class DebuggingService {
     sessionId: string,
     sessionObj: Record<string, unknown>,
     attemptObj: Record<string, unknown>,
-    xpAward: { xpEventId: string; amount: number; baseXP: number; timeBonus: number; livesBonus: number; newlyGrantedBadges: string[] } | null,
+    xpAward: { xpEventId: string | null; amount: number; baseXP: number; timeBonus: number; livesBonus: number; newlyGrantedBadges: string[]; practiceMode?: boolean; rewardStatus?: string } | null,
   ) {
     if (!this.hooks.realtime) return;
     const version = Number(sessionObj.stateVersion);
@@ -673,6 +779,8 @@ export class DebuggingService {
       revisionNumber: doc.revisionNumber,
       status: doc.status,
       livesRemaining: doc.livesRemaining,
+      practiceMode: Boolean(doc.practiceMode),
+      rewardEligible: doc.rewardEligible !== false,
       timeLimitSeconds: doc.timeLimitSeconds,
       baseXP: doc.baseXP,
       startedAt: doc.startedAt,

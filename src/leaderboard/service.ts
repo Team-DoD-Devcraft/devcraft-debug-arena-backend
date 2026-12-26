@@ -64,6 +64,16 @@ export interface PublishResult {
   nextUpdateAt?: string;
 }
 
+function publicLearnerName(profile: { username?: string | null; displayName?: string | null }): string {
+  const uname = typeof profile.username === 'string' ? profile.username.trim() : '';
+  if (uname) return uname;
+  const dname = typeof profile.displayName === 'string' ? profile.displayName.trim() : '';
+  if (dname && !/^[a-f0-9]{24}$/i.test(dname) && !dname.includes('@')) {
+    return dname;
+  }
+  return 'Learner';
+}
+
 function assignRanksAndTiers(
   rows: Array<{ userId: string; displayName: string; xp: number }>,
   eligiblePopulation: number,
@@ -225,7 +235,10 @@ export class LeaderboardService {
         const generation = (latestPub?.generation ?? 0) + 1;
         const publicationId = `pub-${generation}-${randomUUID().slice(0, 8)}`;
 
-        const profiles = await this.progression.LearnerProfile.find({ eligible: true }).session(session).lean();
+        const profiles = await this.progression.LearnerProfile.find({
+          eligible: true,
+          $or: [{ distinctSolvedCount: { $gt: 0 } }, { historicalSolveCount: { $gt: 0 } }],
+        }).session(session).lean();
         const day = utcDayRange(cutoffAt);
         const week = utcWeekWindow(cutoffAt);
         const month = utcMonthRange(cutoffAt);
@@ -283,7 +296,7 @@ export class LeaderboardService {
           const ranked = assignRanksAndTiers(
             profiles.map(p => ({
               userId: p.userId,
-              displayName: p.displayName ?? p.username ?? p.userId,
+              displayName: publicLearnerName(p),
               xp: spec.scoreFn(p),
             })),
             profiles.length,
@@ -472,7 +485,10 @@ export class LeaderboardService {
       throw new ChallengeError(400, 'Invalid weekKey (expected Monday YYYY-MM-DD)');
     }
 
-    const profiles = await this.progression.LearnerProfile.find({ eligible: true }).session(session ?? null).lean();
+    const profiles = await this.progression.LearnerProfile.find({
+      eligible: true,
+      $or: [{ distinctSolvedCount: { $gt: 0 } }, { historicalSolveCount: { $gt: 0 } }],
+    }).session(session ?? null).lean();
     const weeklyAgg = await this.progression.XPEvent.aggregate<{ _id: string; total: number }>([
       { $match: { awardedAt: { $gte: window.start, $lt: window.end } } },
       { $group: { _id: '$userId', total: { $sum: '$amount' } } },
@@ -482,7 +498,7 @@ export class LeaderboardService {
     const computed = assignRanksAndTiers(
       profiles.map(p => ({
         userId: p.userId,
-        displayName: p.displayName ?? p.username ?? p.userId,
+        displayName: publicLearnerName(p),
         xp: xpMap.get(p.userId) ?? 0,
       })),
       profiles.length,
