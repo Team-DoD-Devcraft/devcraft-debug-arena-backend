@@ -20,5 +20,5 @@ export interface CertificationEvidence extends CertificationBinding {
   starterFailedIntendedTest: true;
   referencePassedAll: true;
 }
-// Lookup only. The real judge and its trust channel belong to Prompt 2.
+// Providers return evidence bound to the exact draft and runtime.
 export type CertificationProvider = (expected: Readonly<CertificationBinding>) => Promise<CertificationEvidence | null>;

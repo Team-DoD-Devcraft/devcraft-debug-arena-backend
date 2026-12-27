@@ -41,7 +41,10 @@ export function arenaSessionRouter(service: DebuggingService, authenticate: Requ
   });
 
   router.post('/', submissionJson, route(201, (req, res) =>
-    service.startSession(res.locals.principal!.subject, req.body)));
+    service.startSession(res.locals.principal!.subject, req.body, res.locals.principal!.username)));
+
+  router.get('/reward-states', route(200, (_req, res) =>
+    service.getRewardStates(res.locals.principal!.subject)));
 
   router.get('/', route(200, (req, res) => {
     const rawLimit = req.query.limit;

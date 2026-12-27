@@ -69,7 +69,8 @@ export function progressionRouters(xpService: XPService, authenticate: RequestHa
     res.set('Cache-Control', 'no-store');
     next();
   });
-  learner.get('/progress', route(200, (_req, res) => xpService.getLearnerProgress(res.locals.principal!.subject)));
+  learner.get('/progress', route(200, (_req, res) =>
+    xpService.getLearnerProgress(res.locals.principal!.subject, new Date(), res.locals.principal!.username)));
   learner.get('/xp', route(200, (req, res) =>
     xpService.getLearnerXPHistory(res.locals.principal!.subject, parseLimit(req.query.limit, 50))));
   learner.get('/badges', route(200, (_req, res) => xpService.getLearnerBadges(res.locals.principal!.subject)));
