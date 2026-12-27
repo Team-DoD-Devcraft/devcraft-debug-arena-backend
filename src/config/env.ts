@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { readFileSync } from 'node:fs';
 import { isValidTimeZone } from '../leaderboard/periods.js';
 import type { LeaderboardScheduleConfig } from '../leaderboard/service.js';
 
@@ -67,6 +68,39 @@ export function evaluatorImage(env: NodeJS.ProcessEnv): string {
     throw new Error('EVALUATOR_IMAGE must be a valid Docker image reference.');
   }
   return raw;
+}
+
+export function evaluatorRuntimeDigest(env: NodeJS.ProcessEnv): string {
+  const raw = env.EVALUATOR_RUNTIME_DIGEST?.trim() ?? '';
+  if (!/^sha256:[0-9a-f]{64}$/.test(raw)) throw new Error('EVALUATOR_RUNTIME_DIGEST must be a pinned sha256 digest.');
+  return raw;
+}
+
+export function evaluatorWorkerUrl(env: NodeJS.ProcessEnv): URL {
+  const raw = env.EVALUATOR_WORKER_URL?.trim() ?? '';
+  const parsed = URL.parse(raw);
+  const loopback = parsed && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (!parsed || parsed.username || parsed.password || parsed.hash || parsed.pathname !== '/evaluate'
+      || !(parsed.protocol === 'https:' || (!isDeployedEnv(env) && parsed.protocol === 'http:' && loopback))) {
+    throw new Error('EVALUATOR_WORKER_URL must be an HTTPS /evaluate endpoint (or loopback HTTP outside deployed environments).');
+  }
+  return parsed;
+}
+
+export function evaluatorWorkerSecret(env: NodeJS.ProcessEnv): string {
+  const file = env.EVALUATOR_WORKER_SHARED_SECRET_FILE?.trim();
+  const raw = file ? readFileSync(file, 'utf8').trim() : (env.EVALUATOR_WORKER_SHARED_SECRET?.trim() ?? '');
+  if (raw.length < 32 || raw.length > 512) throw new Error('EVALUATOR_WORKER_SHARED_SECRET must contain 32-512 characters.');
+  return raw;
+}
+
+export function evaluatorMaxConcurrency(env: NodeJS.ProcessEnv): number {
+  const raw = env.EVALUATOR_MAX_CONCURRENCY?.trim() ?? '4';
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(parsed) || parsed < 1 || parsed > 16) {
+    throw new Error('EVALUATOR_MAX_CONCURRENCY must be an integer between 1 and 16.');
+  }
+  return parsed;
 }
 
 export function leaderboardScheduleConfig(env: NodeJS.ProcessEnv): LeaderboardScheduleConfig {
