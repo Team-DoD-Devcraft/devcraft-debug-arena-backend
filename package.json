@@ -25,7 +25,8 @@
     "format": "prettier --write \"src/**/*.{ts,mjs}\"",
     "format:check": "prettier --check \"src/**/*.{ts,mjs}\"",
     "build": "tsc",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "challenges:recertify": "node dist/challenges/recertify.js"
   },
   "dependencies": {
     "cors": "^2.8.6",

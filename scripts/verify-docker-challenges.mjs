@@ -39,7 +39,7 @@ try {
       assert.equal(wrong.session.livesRemaining, 2);
       const win = await arena.submitAttempt(user, session.id, { files: referenceFiles });
       assert.equal(win.session.status, 'completed');
-      assert.equal(win.xpAward.amount, content.baseXP + 2 * win.attempt.receiptRemainingSeconds + 100);
+      assert.equal(win.xpAward.amount, content.baseXP + win.attempt.receiptRemainingSeconds + 50 * win.attempt.receiptLivesRemaining);
       assert.equal((await arena.getSession(user, session.id)).xpAwarded, win.xpAward.amount);
       const nextDay = new Date(Date.now() + 86400000);
       await board.rebuild(nextDay);

@@ -113,7 +113,7 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
   app.use('/api/v1/internal', retention);
 
   app.use(express.json());
-  app.get('/api/auth/me', authenticate, authorize(['learner', 'curator', 'service']),
+  app.get(['/api/auth/me', '/api/v1/arena/auth/me'], authenticate, authorize(['learner', 'curator', 'service']),
     (_req, res) => {
       const { subject, access } = res.locals.principal!;
       res.set('Cache-Control', 'no-store').json({ subject, access });

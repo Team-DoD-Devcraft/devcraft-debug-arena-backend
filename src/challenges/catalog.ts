@@ -84,10 +84,29 @@ export class ChallengeCatalog {
     });
   }
 
-  async clone(slug: string, raw: unknown, curator: string) {
+  private inTransaction<T>(session: ClientSession | undefined, work: (tx: ClientSession) => Promise<T>) {
+    return session ? work(session) : this.db.transaction(work);
+  }
+
+  async recertify(slug: string, sourceId: string, catalogVersion: number, oldRuntime: string, newRuntime: string) {
+    const curator = 'runtime-recertification';
+    return this.db.getClient().withSession(session => session.withTransaction(async () => {
+      const source = await this.revision(sourceId, session);
+      if (!source.publishedAt || source.content.runtimeDigest !== oldRuntime) conflict();
+      const current = await this.models.Challenge.exists({ _id: source.challenge, slug,
+        currentPublishedRevision: source._id, catalogVersion }).session(session);
+      if (!current) conflict();
+      const draft = await this.clone(slug, { sourceRevisionId: sourceId }, curator, session);
+      const edited = await this.edit(draft.id, { draftVersion: draft.draftVersion,
+        content: { runtimeDigest: newRuntime } }, curator, session);
+      return this.publish(draft.id, { draftVersion: edited.draftVersion, catalogVersion }, curator, session);
+    }, { readPreference: 'primary', readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } }));
+  }
+
+  async clone(slug: string, raw: unknown, curator: string, sessionOverride?: ClientSession) {
     const body = record(raw, ['sourceRevisionId']);
     const id = objectId(body.sourceRevisionId);
-    return this.db.transaction(async session => {
+    return this.inTransaction(sessionOverride, async session => {
       const source = await this.revision(id, session);
       const challenge = await this.models.Challenge.findOneAndUpdate({ slug: slugValue(slug), _id: source.challenge },
         { $inc: { lastRevision: 1 } }, { returnDocument: 'after', session });
@@ -103,12 +122,12 @@ export class ChallengeCatalog {
     });
   }
 
-  async edit(id: string, raw: unknown, curator: string) {
+  async edit(id: string, raw: unknown, curator: string, sessionOverride?: ClientSession) {
     const body = record(raw, ['draftVersion', 'content']);
     const version = integer(body.draftVersion, 'draftVersion');
     const changes = record(body.content, contentKeys);
     if (!Object.keys(changes).length) throw new ChallengeError(400, 'Supply at least one content field');
-    return this.db.transaction(async session => {
+    return this.inTransaction(sessionOverride, async session => {
       const revision = await this.draft(id, version, session);
       revision.set('content', parseContent({ ...revision.toObject().content, ...changes }));
       revision.set({ curator, certification: null, draftVersion: version + 1 });
@@ -141,11 +160,11 @@ export class ChallengeCatalog {
     });
   }
 
-  async publish(id: string, raw: unknown, curator: string) {
+  async publish(id: string, raw: unknown, curator: string, sessionOverride?: ClientSession) {
     const body = record(raw, ['draftVersion', 'catalogVersion']);
     const version = integer(body.draftVersion, 'draftVersion');
     const catalogVersion = integer(body.catalogVersion, 'catalogVersion');
-    return this.db.transaction(async session => {
+    return this.inTransaction(sessionOverride, async session => {
       const revision = await this.draft(id, version, session);
       const suite = await this.models.TestSuite.findOne({ revision: revision._id }).session(session);
       if (!suite) throw new ChallengeError(422, 'A hidden behavioral suite is required');
