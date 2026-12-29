@@ -80,7 +80,7 @@ export function evaluatorWorkerUrl(env: NodeJS.ProcessEnv): URL {
   const raw = env.EVALUATOR_WORKER_URL?.trim() ?? '';
   const parsed = URL.parse(raw);
   const loopback = parsed && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
-  if (!parsed || parsed.username || parsed.password || parsed.hash || parsed.pathname !== '/evaluate'
+  if (!parsed || parsed.username || parsed.password || parsed.hash || parsed.search || parsed.pathname !== '/evaluate'
       || !(parsed.protocol === 'https:' || (!isDeployedEnv(env) && parsed.protocol === 'http:' && loopback))) {
     throw new Error('EVALUATOR_WORKER_URL must be an HTTPS /evaluate endpoint (or loopback HTTP outside deployed environments).');
   }

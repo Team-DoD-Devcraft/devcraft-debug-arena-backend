@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkerEvaluator } from '../src/evaluator/worker-client.ts';
-import { parseEvaluationRequest, signWorkerRequest, verifyWorkerRequest } from '../src/evaluator/worker-protocol.ts';
+import { parseEvaluationRequest, signWorkerRequest, verifyWorkerRequest, WORKER_MAX_BODY_BYTES } from '../src/evaluator/worker-protocol.ts';
 import { evaluatorMaxConcurrency, evaluatorRuntimeDigest, evaluatorWorkerUrl } from '../src/config/env.ts';
 
 const secret = 'worker-test-secret-that-is-at-least-32-characters';
@@ -31,6 +31,7 @@ test('worker protocol authenticates exact bodies and rejects replay-window viola
 test('worker deployment configuration requires a pinned runtime and private endpoint', () => {
   assert.equal(evaluatorRuntimeDigest({ EVALUATOR_RUNTIME_DIGEST: digest }), digest);
   assert.equal(evaluatorWorkerUrl({ NODE_ENV: 'development', EVALUATOR_WORKER_URL: 'http://127.0.0.1:5013/evaluate' }).pathname, '/evaluate');
+  assert.throws(() => evaluatorWorkerUrl({ NODE_ENV: 'production', EVALUATOR_WORKER_URL: 'https://worker.example/evaluate?pool=arena' }));
   assert.equal(evaluatorMaxConcurrency({ EVALUATOR_MAX_CONCURRENCY: '2' }), 2);
   assert.throws(() => evaluatorRuntimeDigest({ EVALUATOR_RUNTIME_DIGEST: 'latest' }));
   assert.throws(() => evaluatorWorkerUrl({ NODE_ENV: 'production', EVALUATOR_WORKER_URL: 'http://127.0.0.1:5013/evaluate' }));
@@ -48,6 +49,9 @@ test('worker client rejects invalid requests before crossing the boundary', asyn
   assert.equal(response.verdict, 'infra_error');
   assert.equal(calls, 0);
   assert.equal(parseEvaluationRequest(invalid), null);
+  assert.equal(parseEvaluationRequest({ ...request, testCases: [{ ...request.testCases[0], description: 'x'.repeat(1024) }] })?.testCases[0].description.length, 1024);
+  assert.equal(parseEvaluationRequest({ ...request, testCases: [{ ...request.testCases[0], description: 'x'.repeat(1025) }] }), null);
+  assert.equal(WORKER_MAX_BODY_BYTES, 24 * 1024 * 1024);
 });
 
 test('worker client fails closed when the worker is unavailable or returns malformed data', async () => {

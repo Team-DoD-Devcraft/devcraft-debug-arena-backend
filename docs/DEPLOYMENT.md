@@ -40,7 +40,8 @@ The scheduler checks on startup and once per minute. Following downtime, it runs
 
 ## 4. Production runtime
 
-- Run Node.js 24 on a Linux host with the Docker daemon and the built `devcraft-arena-evaluator:latest` image from `Dockerfile.evaluator`. Staging and production enforce `EVALUATOR_MODE=docker`.
+- Run Node.js 24 on a Linux host with the Docker daemon and the separately managed evaluator worker built from `Dockerfile.evaluator-worker`. Staging and production enforce `EVALUATOR_MODE=docker` and require `EVALUATOR_RUNTIME_DIGEST`, `EVALUATOR_WORKER_URL`, and `EVALUATOR_WORKER_SHARED_SECRET_FILE`.
+- Configure the worker with `EVALUATOR_WORKER_BIND` on its dedicated evaluator interface, its TLS key/certificate files, and `EVALUATOR_WORKER_TLS_SERVER_NAME` set to the certificate hostname used by the Docker health probe. Mount the shared secret and worker certificate into the API/worker processes without committing either file; the runtime digest must match the worker image ID exactly.
 - Supply the central JWT issuer, audience, HTTPS JWKS endpoint and authorized role/scope mappings. Set the backend `FRONTEND_URL` to the browser origin and the frontend `VITE_ARENA_API_URL` to the backend origin.
 - Run one API instance for in-process Socket.IO delivery. A multi-instance rollout needs cross-instance event delivery and a verified polling affinity configuration.
 - `GET /api/health` reports process liveness. `GET /api/health/ready` reports MongoDB readiness and returns HTTP 503 if the database ping fails. Both probes bypass rate limiting.

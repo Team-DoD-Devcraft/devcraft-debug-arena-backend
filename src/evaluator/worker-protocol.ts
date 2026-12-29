@@ -1,7 +1,9 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { EvaluationRequest, EvaluationResult } from './types.js';
 
-export const WORKER_MAX_BODY_BYTES = 2 * 1024 * 1024;
+// JSON.stringify can expand control characters several-fold. Keep the transport
+// ceiling above the 4 MiB authoring request limit after that escaping.
+export const WORKER_MAX_BODY_BYTES = 24 * 1024 * 1024;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const DIFFICULTIES = new Set(['Beginner', 'Intermediate', 'Advanced']);
 const REQUEST_KEYS = new Set([
@@ -28,7 +30,7 @@ function files(value: unknown): value is Array<{ path: string; content: string }
 function testCases(value: unknown): value is Array<{ testId: string; description: string; testScript: string }> {
   return Array.isArray(value) && value.length > 0 && value.length <= 64 && value.every(test =>
     record(test) && Object.keys(test).every(key => key === 'testId' || key === 'description' || key === 'testScript')
-      && boundedString(test.testId, 128) && boundedString(test.description, 512)
+      && boundedString(test.testId, 128) && boundedString(test.description, 1024)
       && boundedString(test.testScript, 256 * 1024),
   );
 }
@@ -64,7 +66,7 @@ export function isEvaluationResult(value: unknown): value is EvaluationResult {
     && Number.isSafeInteger(totalTests) && totalTests >= 0
     && failedTests.length <= 64
     && failedTests.every(test => record(test) && boundedString(test.testId, 128)
-      && typeof test.description === 'string' && test.description.length <= 512
+      && typeof test.description === 'string' && test.description.length <= 1024
       && typeof test.message === 'string' && test.message.length <= 4096)
     && ['terminalLogs', 'browserLogs', 'compilerErrors'].every(key => Array.isArray(diagnostics[key])
       && diagnostics[key].length <= 32 && diagnostics[key].every((line: unknown) => typeof line === 'string' && line.length <= 4096))

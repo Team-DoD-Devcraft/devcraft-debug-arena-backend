@@ -21,6 +21,10 @@ if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $secretPath -PathType Leaf)) {
     throw "Existing evaluator worker shared-secret file is missing: $secretPath"
 }
+$sharedSecret = (Get-Content -LiteralPath $secretPath -Raw -ErrorAction Stop).Trim()
+if ($sharedSecret.Length -lt 32 -or $sharedSecret.Length -gt 512) {
+    throw 'The existing evaluator worker shared-secret file must contain 32-512 characters.'
+}
 
 $settings = @{}
 foreach ($line in Get-Content -LiteralPath $profilePath) {
@@ -38,11 +42,12 @@ foreach ($line in Get-Content -LiteralPath $profilePath) {
 
 $runtimeDigest = [string]$settings['EVALUATOR_RUNTIME_DIGEST']
 $workerUrl = [string]$settings['EVALUATOR_WORKER_URL']
-if ($runtimeDigest -notmatch '^sha256:[0-9a-f]{64}$') {
+if ($runtimeDigest -cnotmatch '^sha256:[0-9a-f]{64}$') {
     throw 'The existing evaluator runtime pin is missing or malformed.'
 }
 try { $parsedWorkerUrl = [Uri]$workerUrl } catch { throw 'The existing evaluator worker URL is malformed.' }
-if ($parsedWorkerUrl.Scheme -ne 'https' -or $parsedWorkerUrl.AbsolutePath -ne '/evaluate') {
+if ($parsedWorkerUrl.Scheme -ne 'https' -or $parsedWorkerUrl.UserInfo -or $parsedWorkerUrl.Query -or
+    $parsedWorkerUrl.Fragment -or $parsedWorkerUrl.AbsolutePath -cne '/evaluate') {
     throw 'The existing evaluator worker URL must be HTTPS and end in /evaluate.'
 }
 
