@@ -4,7 +4,13 @@ import { createServer as createHttpsServer } from 'node:https';
 import { resolveDockerImage, DockerEvaluator } from '../evaluator/docker-evaluator.js';
 import { evaluatorImage, evaluatorMaxConcurrency, evaluatorRuntimeDigest, evaluatorTimeoutMs, evaluatorWorkerSecret } from '../config/env.js';
 import { infraResult } from '../evaluator/worker-protocol.js';
-import { parseEvaluationRequest, verifyWorkerRequest, WORKER_MAX_BODY_BYTES } from '../evaluator/worker-protocol.js';
+import {
+  parseEvaluationRequest,
+  releaseWorkerBodyCapacity,
+  tryAcquireWorkerBodyCapacity,
+  verifyWorkerRequest,
+  WORKER_MAX_BODY_BYTES,
+} from '../evaluator/worker-protocol.js';
 
 async function main(): Promise<void> {
   const secret = evaluatorWorkerSecret(process.env);
@@ -34,12 +40,29 @@ async function main(): Promise<void> {
     if (req.method !== 'POST' || req.url !== '/evaluate') { res.writeHead(404).end(); return; }
     const declared = Number(req.headers['content-length'] ?? '0');
     if (!Number.isFinite(declared) || declared < 2 || declared > WORKER_MAX_BODY_BYTES) { res.writeHead(413).end(); return; }
+    if (!tryAcquireWorkerBodyCapacity(WORKER_MAX_BODY_BYTES)) { res.writeHead(503).end(); return; }
+    let released = false;
+    const releaseBodyCapacity = () => {
+      if (!released) {
+        released = true;
+        releaseWorkerBodyCapacity(WORKER_MAX_BODY_BYTES);
+      }
+    };
+    req.once('aborted', releaseBodyCapacity);
+    req.once('error', releaseBodyCapacity);
+    res.once('close', releaseBodyCapacity);
+    req.setTimeout(30_000, () => { releaseBodyCapacity(); req.destroy(); });
     const chunks: Buffer[] = [];
     let size = 0;
-    for await (const chunk of req) {
-      size += Buffer.byteLength(chunk);
-      if (size > WORKER_MAX_BODY_BYTES) { res.writeHead(413).end(); return; }
-      chunks.push(Buffer.from(chunk));
+    try {
+      for await (const chunk of req) {
+        size += Buffer.byteLength(chunk);
+        if (size > WORKER_MAX_BODY_BYTES) { res.writeHead(413).end(); return; }
+        chunks.push(Buffer.from(chunk));
+      }
+    } finally {
+      req.setTimeout(0);
+      releaseBodyCapacity();
     }
     const body = Buffer.concat(chunks).toString('utf8');
     const timestamp = String(req.headers['x-devcraft-worker-timestamp'] ?? '');

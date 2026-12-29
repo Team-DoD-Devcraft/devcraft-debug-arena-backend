@@ -4,6 +4,19 @@ import type { EvaluationRequest, EvaluationResult } from './types.js';
 // JSON.stringify can expand control characters several-fold. Keep the transport
 // ceiling above the 4 MiB authoring request limit after that escaping.
 export const WORKER_MAX_BODY_BYTES = 24 * 1024 * 1024;
+export const WORKER_MAX_IN_FLIGHT_BODY_BYTES = WORKER_MAX_BODY_BYTES * 2;
+let inFlightBodyBytes = 0;
+
+export function tryAcquireWorkerBodyCapacity(bytes: number): boolean {
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || inFlightBodyBytes + bytes > WORKER_MAX_IN_FLIGHT_BODY_BYTES) return false;
+  inFlightBodyBytes += bytes;
+  return true;
+}
+
+export function releaseWorkerBodyCapacity(bytes: number): void {
+  if (Number.isSafeInteger(bytes) && bytes > 0) inFlightBodyBytes = Math.max(0, inFlightBodyBytes - bytes);
+}
+
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const DIFFICULTIES = new Set(['Beginner', 'Intermediate', 'Advanced']);
 const REQUEST_KEYS = new Set([

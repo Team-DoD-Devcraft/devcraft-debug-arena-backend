@@ -1,7 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkerEvaluator } from '../src/evaluator/worker-client.ts';
-import { parseEvaluationRequest, signWorkerRequest, verifyWorkerRequest, WORKER_MAX_BODY_BYTES } from '../src/evaluator/worker-protocol.ts';
+import {
+  parseEvaluationRequest,
+  releaseWorkerBodyCapacity,
+  signWorkerRequest,
+  tryAcquireWorkerBodyCapacity,
+  verifyWorkerRequest,
+  WORKER_MAX_BODY_BYTES,
+  WORKER_MAX_IN_FLIGHT_BODY_BYTES,
+} from '../src/evaluator/worker-protocol.ts';
 import { evaluatorMaxConcurrency, evaluatorRuntimeDigest, evaluatorWorkerUrl } from '../src/config/env.ts';
 
 const secret = 'worker-test-secret-that-is-at-least-32-characters';
@@ -35,7 +43,21 @@ test('worker deployment configuration requires a pinned runtime and private endp
   assert.equal(evaluatorMaxConcurrency({ EVALUATOR_MAX_CONCURRENCY: '2' }), 2);
   assert.throws(() => evaluatorRuntimeDigest({ EVALUATOR_RUNTIME_DIGEST: 'latest' }));
   assert.throws(() => evaluatorWorkerUrl({ NODE_ENV: 'production', EVALUATOR_WORKER_URL: 'http://127.0.0.1:5013/evaluate' }));
+  assert.throws(() => evaluatorWorkerUrl({ NODE_ENV: 'production', EVALUATOR_WORKER_URL: 'https://worker.example/evaluate?' }));
   assert.throws(() => evaluatorMaxConcurrency({ EVALUATOR_MAX_CONCURRENCY: '17' }));
+});
+
+test('worker body admission bounds aggregate unauthenticated buffering and releases capacity', () => {
+  assert.equal(WORKER_MAX_IN_FLIGHT_BODY_BYTES, WORKER_MAX_BODY_BYTES * 2);
+  assert.equal(tryAcquireWorkerBodyCapacity(WORKER_MAX_BODY_BYTES), true);
+  assert.equal(tryAcquireWorkerBodyCapacity(WORKER_MAX_BODY_BYTES), true);
+  assert.equal(tryAcquireWorkerBodyCapacity(WORKER_MAX_BODY_BYTES), false);
+  releaseWorkerBodyCapacity(WORKER_MAX_BODY_BYTES);
+  assert.equal(tryAcquireWorkerBodyCapacity(WORKER_MAX_BODY_BYTES), true);
+  releaseWorkerBodyCapacity(WORKER_MAX_BODY_BYTES * 2);
+  releaseWorkerBodyCapacity(WORKER_MAX_BODY_BYTES);
+  assert.equal(tryAcquireWorkerBodyCapacity(WORKER_MAX_IN_FLIGHT_BODY_BYTES), true);
+  releaseWorkerBodyCapacity(WORKER_MAX_IN_FLIGHT_BODY_BYTES);
 });
 
 test('worker client rejects invalid requests before crossing the boundary', async () => {
