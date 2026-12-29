@@ -158,3 +158,58 @@ After review and authorization, use the Atlas-backed arena API with a central ac
 6. After all nine succeed, check the learner catalog and the signed-in **Available Challenges** section with draft preview disabled.
 
 To repeat the disposable checks from the backend on Node 24, run `npm run verify:docker`. For the browser integration, build the sibling central auth backend and the arena backend, then run `npm run verify:browser` with the sibling frontend dependencies and Microsoft Edge installed.
+
+## Operator workflow for the December 2026 runtime change
+
+Use a fresh PowerShell window on the deployment host. Build the reviewed backend
+as a separately tagged maintenance image. Run it as a one-off Arena container
+using the deployment's existing network, trusted CA, worker secret and MongoDB
+configuration. The command requires the configured evaluator pin to match
+`sha256:74b8c59794959d28fb4eb08f49aa1e187f85ee8d591ce287e4fa20a2c56b62b5`.
+It selects and checks `devcraft_debug_arena` and disables automatic collection
+and index creation. No curator token or Docker socket is required.
+
+```powershell
+Set-Location D:\workspace\04_Development\University_projects\devcraft-debug-arena-backend
+docker build -t devcraft-arena-recert:reviewed .
+if ($LASTEXITCODE) { throw 'Maintenance build failed' }
+Set-Location ..\devcraft\deployment
+$env:ARENA_IMAGE = 'devcraft-arena-recert:reviewed'
+docker compose run --rm --no-deps -T arena npm run challenges:recertify
+```
+
+Save the dry-run inventory, revision IDs and catalog versions. Investigate
+unexpected counts, digests or active sessions before approving. The dry-run
+reads catalog and session metadata and performs no worker calls. During apply,
+each challenge commits independently. The command clones the current revision
+and private suite, edits the runtime binding and calls the standard publisher
+with the observed catalog version. Trusted reference and starter evaluations
+must both produce the expected outcomes through the authenticated HTTPS worker.
+Any stale version or failed certification stops the command. Earlier committed
+challenges stay published and a retry skips them. Run the dry-run again before
+retrying. Keep the same reviewed maintenance image throughout.
+
+**Apply only after manual approval**, in the same PowerShell window:
+
+```powershell
+docker compose run --rm --no-deps -T arena npm run challenges:recertify -- --apply
+```
+
+Repeat the dry-run to verify every intended slug reports `already current`.
+Compare IDs and versions against the saved inventory and the apply output.
+Close the maintenance shell when finished. New sessions use the current revision.
+Active and pending sessions keep their original revision and reward eligibility.
+With the old image missing, evaluation on those sessions remains unavailable.
+Allow normal expiry or voluntary surrender. Coordinate a maintenance window if
+learners still have active sessions. Do not rewrite attempts or replay rewards.
+
+**Rollback.** Stop further apply runs and retain the inventory and previous
+immutable revisions. If necessary, a curator can retire the affected current
+revision using its current catalog version to pause new starts. Restoring play
+on the old runtime requires recovering the exact old image and verifying its
+ID on the dedicated worker. Coordinate the Arena and worker pins in maintenance,
+then use the existing curator clone endpoint with the recorded historical
+source revision ID and publish the clone with fresh trusted certification and
+the current catalog version. Verify every slug before reopening. While the old
+image is unavailable, rollback to playable old challenges is blocked. Restoring
+a whole database would also rewind unrelated learner and reward history.

@@ -26,7 +26,7 @@ npx tsc --noEmit -p tsconfig.json
 npm run lint
 npm run build
 ```
-Set `VITE_ARENA_API_URL=https://api.devcraft.example` before `npm run build`.
+Set `VITE_ARENA_API_URL=/` before `npm run build` for a same-origin deployment.
 
 ## 3. Atlas, rate limits and publication schedule
 

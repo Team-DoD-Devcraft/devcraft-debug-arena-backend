@@ -7,9 +7,12 @@ import { ChallengeCatalog } from './challenges/catalog.js';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
 import {
   certificationUrl,
-  evaluatorImage,
   evaluatorMode,
   evaluatorTimeoutMs,
+  evaluatorMaxConcurrency,
+  evaluatorRuntimeDigest,
+  evaluatorWorkerSecret,
+  evaluatorWorkerUrl,
   leaderboardScheduleConfig,
   loadConfig,
   optionalServiceUrl,
@@ -17,7 +20,7 @@ import {
 } from './config/env.js';
 import { identityConfig } from './config/identity.js';
 import { createHttpCertificationProvider, trustedDraftProvider } from './evaluator/certification-provider.js';
-import { DockerEvaluator, resolveDockerImage } from './evaluator/docker-evaluator.js';
+import { WorkerEvaluator } from './evaluator/worker-client.js';
 import { BackgroundScheduler } from './jobs/scheduler.js';
 import { LeaderboardService, type PublishResult } from './leaderboard/service.js';
 import { shutdown } from './lifecycle.js';
@@ -38,7 +41,9 @@ async function start(): Promise<void> {
   const timeoutMs = evaluatorTimeoutMs(process.env.EVALUATOR_TIMEOUT_MS);
   const mode = evaluatorMode(process.env);
   if (mode !== 'docker') throw new Error('Serving certified challenges requires Docker.');
-  const image = await resolveDockerImage(evaluatorImage(process.env));
+  const runtimeDigest = evaluatorRuntimeDigest(process.env);
+  const workerUrl = evaluatorWorkerUrl(process.env);
+  const workerSecret = evaluatorWorkerSecret(process.env);
   const schedule = leaderboardScheduleConfig(process.env);
   const certUrl = certificationUrl(process.env);
   optionalServiceUrl(process.env, 'CENTRAL_ROSTER_URL');
@@ -48,10 +53,16 @@ async function start(): Promise<void> {
   const xpService = new XPService(mongoose.connection);
   const leaderboardService = new LeaderboardService(mongoose.connection, schedule);
   const rateLimiter = createMongoRateLimiter(mongoose.connection);
-  const evaluator = new DockerEvaluator({ image, timeoutMs });
+  const evaluator = new WorkerEvaluator({
+    endpoint: workerUrl,
+    secret: workerSecret,
+    runtimeDigest,
+    timeoutMs,
+    maxConcurrency: evaluatorMaxConcurrency(process.env),
+  });
   const catalog = new ChallengeCatalog(
     mongoose.connection,
-    certUrl ? createHttpCertificationProvider(certUrl, certToken) : trustedDraftProvider(evaluator, image),
+    certUrl ? createHttpCertificationProvider(certUrl, certToken) : trustedDraftProvider(evaluator, runtimeDigest),
   );
   const retentionService = new RetentionService(mongoose.connection);
 

@@ -87,9 +87,17 @@ function transpileFile(filePath: string, source: string): { code?: string; error
   return { code: result.outputText, errors: [] };
 }
 
+function dockerCliEnv(): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH ?? '',
+    ...(process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    DOCKER_HOST: process.env.DOCKER_HOST,
+  };
+}
+
 export async function resolveDockerImage(image: string): Promise<string> {
   const { stdout } = await promisify(execFile)('docker', ['image', 'inspect', '--format', '{{.Id}}', '--', image],
-    { timeout: 5000, windowsHide: true, maxBuffer: 4096 });
+    { env: dockerCliEnv(), timeout: 5000, windowsHide: true, maxBuffer: 4096 });
   const id = stdout.trim();
   if (!/^sha256:[a-f0-9]{64}$/.test(id)) throw new Error('Invalid Docker image identity');
   return id;
@@ -122,10 +130,7 @@ export function buildDockerRunArgs(image: string, containerName: string): string
 
 function defaultSpawn(spec: ContainerSpawnSpec): ChildProcessWithoutNullStreams {
   return spawn(spec.command, spec.args, {
-    env: {
-      PATH: process.env.PATH ?? '',
-      ...(process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-    },
+    env: dockerCliEnv(),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -134,10 +139,7 @@ function defaultSpawn(spec: ContainerSpawnSpec): ChildProcessWithoutNullStreams 
 async function defaultRemove(containerName: string): Promise<void> {
   await new Promise<void>(resolve => {
     const rm = spawn('docker', ['rm', '-f', containerName], {
-      env: {
-        PATH: process.env.PATH ?? '',
-        ...(process.platform === 'win32' && process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-      },
+      env: dockerCliEnv(),
       stdio: 'ignore',
       windowsHide: true,
     });

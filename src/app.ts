@@ -8,7 +8,7 @@ import { ChallengeCatalog } from './challenges/catalog.js';
 import { challengeRouters } from './challenges/routes.js';
 import { verifyDatabase } from './config/database.js';
 import type { IdentityConfig } from './config/identity.js';
-import { DockerEvaluator } from './evaluator/docker-evaluator.js';
+import { UnavailableEvaluator } from './evaluator/unavailable.js';
 import { leaderboardRouters } from './leaderboard/routes.js';
 import { LeaderboardService, type LeaderboardScheduleConfig, type PublishResult } from './leaderboard/service.js';
 import { errorHandler, notFound } from './middleware/errors.js';
@@ -54,7 +54,7 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
   const leaderboardService = modules.leaderboardService ?? new LeaderboardService(db, options.leaderboardSchedule);
   const debuggingService = modules.debuggingService ?? new DebuggingService(
     db,
-    new DockerEvaluator(),
+    new UnavailableEvaluator(),
     xpService,
     { realtime: options.realtime },
   );
@@ -113,7 +113,7 @@ export function createApp(options: AppOptions, catalogOrModules?: ChallengeCatal
   app.use('/api/v1/internal', retention);
 
   app.use(express.json());
-  app.get('/api/auth/me', authenticate, authorize(['learner', 'curator', 'service']),
+  app.get(['/api/auth/me', '/api/v1/arena/auth/me'], authenticate, authorize(['learner', 'curator', 'service']),
     (_req, res) => {
       const { subject, access } = res.locals.principal!;
       res.set('Cache-Control', 'no-store').json({ subject, access });
