@@ -63,7 +63,7 @@ export class WorkerEvaluator implements CodeEvaluator {
           'X-DevCraft-Worker-Signature': signWorkerRequest(this.secret, timestamp, nonce, body),
         },
         body,
-        signal: AbortSignal.timeout(this.timeoutMs + 2_000),
+        signal: AbortSignal.timeout(this.timeoutMs + 3_000),
       });
       if (!response.ok) return infraResult('Evaluator worker unavailable.', queueTimeMs);
       const result = await response.json().catch(() => null);
