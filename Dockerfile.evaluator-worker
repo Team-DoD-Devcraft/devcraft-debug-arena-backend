@@ -22,5 +22,5 @@ COPY src/evaluator/learner-runner.mjs ./src/evaluator/learner-runner.mjs
 USER node
 EXPOSE 5013
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD node -e "const fs=require('fs'),http=require('http'),https=require('https'); const caFile=process.env.EVALUATOR_WORKER_TLS_CERT_FILE; const opts={hostname:'127.0.0.1',port:process.env.EVALUATOR_WORKER_PORT || 5013,path:'/health'}; const lib=caFile?https:http; if(caFile){opts.ca=fs.readFileSync(caFile); opts.servername=process.env.EVALUATOR_WORKER_TLS_SERVER_NAME || 'localhost';} const req=lib.get(opts,r=>process.exit(r.statusCode===200?0:1)); req.setTimeout(4000,()=>{req.destroy();process.exit(1)}); req.on('error',()=>process.exit(1));"
+  CMD ["node", "dist/evaluator-worker/healthcheck.js"]
 CMD ["node", "dist/evaluator-worker/server.js"]
